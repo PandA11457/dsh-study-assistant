@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, __test } from '../index.js'
 
-const { splitSourceIntoChunks, coalesceMappedPoints, makeWellFormedText } = __test
+const { splitSourceIntoChunks, coalesceMappedPoints, makeWellFormedText, normalizeStructured } = __test
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function fakeCtx(llm) {
@@ -444,4 +444,74 @@ test('background import acknowledges immediately and classifies an English-writt
   const state = await api.get('/state')
   assert.equal(state.state.documents.length, 1)
   assert.equal(state.state.documents[0].subject, 'math')
+})
+
+test('structured points keep ordered subpoints and coalescing merges complementary details without duplicates', () => {
+  const first = normalizeStructured({
+    subject: 'math', summary: '级数复习。', catalogVersion: __test.CATALOG_VERSION,
+    points: [{
+      unitId: 'math.calculus.series.positive', definition: '正项级数的定义与基本性质。',
+      subpoints: ['细讲 1：先验证各项非负，这是使用比较判别法的前提。', '比值审敛法的条件与失效情形。'],
+      derivation: ['写出部分和。', '说明单调有界。'], keyFormula: '\\sum u_n', why: '判断敛散性。',
+    }], relations: [], questions: [],
+  }, 'series.md')
+  assert.equal(first.points.length, 1)
+  assert.equal(first.points[0].subpoints.length, 2)
+  assert.match(first.points[0].subpoints[0], /^先验证各项非负/)
+
+  const second = {
+    ...first.points[0],
+    definition: '更短。',
+    subpoints: ['比值审敛法的条件与失效情形。', '根值审敛法：适用于含 n 次幂的项。', '积分判别法：要求函数连续、非负、单调递减。'],
+    derivation: ['较短。'],
+  }
+  const merged = coalesceMappedPoints([{ normalized: { points: [first.points[0]] } }, { normalized: { points: [second] } }])
+  assert.equal(merged.length, 1)
+  assert.equal(merged[0].definition, '正项级数的定义与基本性质。')
+  assert.deepEqual(merged[0].subpoints, [
+    '先验证各项非负，这是使用比较判别法的前提。',
+    '比值审敛法的条件与失效情形。',
+    '根值审敛法：适用于含 n 次幂的项。',
+    '积分判别法：要求函数连续、非负、单调递减。',
+  ])
+})
+
+test('all deferred imports save only the raw file first; English wordbooks are split by explicit step two', async (t) => {
+  const api = await withServer(t, {})
+  const content = 'apple /ˈæpl/ n. 苹果\nbook /bʊk/ n. 书\ncat /kæt/ n. 猫'
+  const jobId = 'import-test-english-deferred-1'
+  const accepted = await api.post('/import', { name: 'reading-book.txt', content, defer: true, background: true, jobId })
+  assert.equal(accepted.status, 202)
+  let progress
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    await sleep(25)
+    progress = (await api.get(`/import-progress?jobId=${jobId}`)).progress
+    if (progress?.state === 'done' || progress?.state === 'error') break
+  }
+  assert.equal(progress?.state, 'done')
+  const pending = progress.result.document
+  assert.equal(progress.result.pending, true)
+  assert.equal(pending.processingStatus, 'pending')
+  assert.equal(pending.materialType, undefined)
+  assert.equal(pending.words, undefined)
+  const state1 = await api.get('/state')
+  assert.equal(state1.state.documents.length, 1)
+  assert.equal(state1.state.documents[0].rawLength, content.length)
+  assert.equal(state1.state.documents[0].processingStatus, 'pending')
+
+  const secondJob = 'import-test-english-structured-2'
+  const second = await api.post('/documents/reextract', { docId: pending.id, background: true, jobId: secondJob })
+  assert.equal(second.status, 202)
+  let secondProgress
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    await sleep(25)
+    secondProgress = (await api.get(`/import-progress?jobId=${secondJob}`)).progress
+    if (secondProgress?.state === 'done' || secondProgress?.state === 'error') break
+  }
+  assert.equal(secondProgress?.state, 'done')
+  assert.equal(secondProgress.result.english, true)
+  assert.equal(secondProgress.result.materialType, 'wordbook')
+  assert.equal(secondProgress.result.document.id, pending.id)
+  assert.deepEqual(secondProgress.result.document.words.map((word) => word.word), ['apple', 'book', 'cat'])
+  assert.equal(secondProgress.result.document.processingStatus, 'extracted')
 })

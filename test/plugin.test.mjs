@@ -547,7 +547,7 @@ test('binary import parses a real PDF locally, then sends its text to the DSH mo
   assert.equal(body.document.rawText, undefined)
   assert.equal(body.document.points[0].name, '梯度下降')
   assert.equal(env.calls.length, 1)
-  assert.match(env.calls[0].system, /严谨的学习研究助理/)
+  assert.match(env.calls[0].system, /严谨的大学课程助教|严谨的学习研究助理/)
   assert.match(env.calls[0].messages[0].content[0].text, /Gradient Descent/)
   assert.match(env.calls[0].messages[0].content[0].text, /negative gradient direction/)
   // The host's temporary upload directory is cleaned up after import.

@@ -1,6 +1,6 @@
 {
   "name": "dsh-study-assistant",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "description": "学习研究档案 — 原生 DSH 学习工作台：多文件导入、LaTeX 知识点、英语词书与真题题库、练习评估、可缩放知识图谱与资料问答。",
   "icon": "icon.svg",

@@ -239,6 +239,60 @@ function parsePhoneticDictionary(content) {
   return entries
 }
 
+// Scanned vocabulary books are often OCR'd into a handful of very long lines,
+// e.g. "act [ ækt] vi. 行动 active [ 'æktlv] a. 活跃的 ..." with no line
+// breaks between entries. Anchor on a word immediately followed by [phonetic]
+// and split at the next anchor. The old line-based parser cannot do this.
+function parseOcrGlossary(content) {
+  const raw = text(content).replace(/\r\n?/g, '\n')
+  const anchor = /([A-Za-z][A-Za-z'’\-]{1,36})\s*(\d{0,3})\s*[\[［]/g
+  const candidates = []
+  let match
+  while ((match = anchor.exec(raw))) {
+    if (/[A-Za-z0-9]/.test(raw[match.index - 1] || '')) continue
+    const innerStart = anchor.lastIndex
+    const tail = raw.slice(innerStart, innerStart + 55)
+    const close = tail.search(/[\]］]/)
+    if (close < 1) continue
+    const phonetic = tail.slice(0, close).trim()
+    if (!phonetic || /[\[［\n]/.test(phonetic) || /[\u4e00-\u9fff]/.test(phonetic)) continue
+    const latin = (phonetic.match(/[A-Za-zæɑɒɔəɜɪʊʌθðʃʒŋçɡɹɾɚɝː']/g) || []).length
+    if (latin < 2 || /^[\d\s.,;:'’·-]+$/.test(phonetic)) continue
+    candidates.push({ word: match[1].replace(/[’]/g, "'"), phonetic: phonetic.replace(/\s+/g, ' '), start: match.index, contentStart: innerStart + close + 1 })
+    anchor.lastIndex = innerStart + close + 1
+  }
+  const clean = (value) => value
+    .replace(/\[第\s*\d+\s*页\]/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*([，。；：、）】])\s*/g, '$1')
+    .replace(/([（【])\s+/g, '$1')
+    .trim()
+  const entries = []
+  for (let index = 0; index < candidates.length; index += 1) {
+    const item = candidates[index]
+    const next = candidates[index + 1]
+    let meaning = clean(raw.slice(item.contentStart, next ? next.start : Math.min(raw.length, item.contentStart + 520)))
+    // Drop page furniture / the next section's instructions.
+    meaning = meaning.replace(/^[\s:：,，.。;；\-–—·•]+/, '')
+    if (!meaning) continue
+    const stop = meaning.search(/[\[［【]\s*(?:例|记|考|辨|析|派|同|反|参|用|搭|联|真)\s*[\]］】]|(?:^|\s)(?:真题例句|典型例句|例句|助记|联想|词根记忆|词根|搭配|派生|辨析|考点)\s*[:：]/)
+    if (stop > 0) meaning = meaning.slice(0, stop).trim()
+    // Keep cards readable; very long OCR segments include example paragraphs.
+    if (meaning.length > 320) {
+      const cut = meaning.slice(0, 320)
+      const last = Math.max(cut.lastIndexOf('。'), cut.lastIndexOf('；'), cut.lastIndexOf(' '))
+      meaning = (last > 120 ? cut.slice(0, last) : cut).trim()
+    }
+    let partOfSpeech = ''
+    const pos = meaning.match(POS_PREFIX_RE)
+    if (pos) { partOfSpeech = pos[1].trim(); meaning = meaning.slice(pos[0].length).trim() }
+    meaning = meaning.replace(/\s*[·•]\s*/g, '·').trim()
+    if (!meaning || meaning.length < 2) continue
+    entries.push({ word: item.word, phonetic: item.phonetic, partOfSpeech, meaning, example: '' })
+  }
+  return entries
+}
+
 function cleanWordLine(line) {
   let s = trim(line)
   s = s.replace(/^\s*(?:[-*•·●▪▫]|\d{1,4}\s*[.、．)])\s*/, '')
@@ -333,8 +387,15 @@ export function parseWordbook({ name = '', content = '' } = {}) {
   }
   if (!words.length) {
     const dictionaryEntries = parsePhoneticDictionary(content)
-    if (dictionaryEntries.length) {
-      for (const item of dictionaryEntries) add(item)
+    const ocrEntries = parseOcrGlossary(content)
+    // Scanned OCR can be misread as ONE huge dictionary entry by the line
+    // parser. Prefer the anchor splitter whenever it recovers materially more
+    // entries (normal text/CSV wordbooks still use the original parser).
+    const useOcr = ocrEntries.length > dictionaryEntries.length && ocrEntries.length >= Math.max(8, Math.ceil(dictionaryEntries.length * 1.5))
+    const chosen = useOcr ? ocrEntries : dictionaryEntries
+    if (chosen.length) {
+      for (const item of chosen) add(item)
+      if (useOcr) warnings.push(`检测到扫描词书版式：已按音标锚点拆分为 ${words.length} 个独立词条；OCR 可能存在形近字，请以原书核对。`)
     }
   }
   if (!words.length) {

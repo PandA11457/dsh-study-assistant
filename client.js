@@ -5,6 +5,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useState, useEffect, useMemo, useRef } = React
     const API = '/study-archive'
+    let ACTIVE_JOB_ID = ''
 
     const CSS = `
 .dsa-root{--dsa-ink:var(--dsw-alias-label-primary,#1d2a33);--dsa-muted:var(--dsw-alias-label-secondary,#68737a);--dsa-faint:var(--dsw-alias-label-tertiary,#8c9499);--dsa-bg:var(--dsw-alias-bg-layer-1,#ffffff);--dsa-bg2:var(--dsw-alias-bg-layer-2,#f7f8fa);--dsa-line:var(--dsw-alias-border-l2,#d7dce0);--dsa-line-soft:var(--dsw-alias-border-l3,#e8ebed);--dsa-accent:var(--dsw-alias-brand-primary,#1c4d6f);--dsa-accent-soft:color-mix(in srgb,var(--dsa-accent) 9%,transparent);--dsa-ok:var(--dsw-alias-state-success-primary,#237a57);--dsa-err:var(--dsw-alias-state-error-primary,#b43a32);--dsa-warn:#a56b20;color:var(--dsa-ink);font-family:inherit;font-size:13.5px;line-height:1.62;max-width:1160px;margin:0 auto;padding:6px 2px 44px}
@@ -211,6 +212,13 @@ window.__ModuleLoader__.load({
 .dsa-root ::selection{background:#d7e3eb;color:#132d3d}
 .dsa-root .dsa-extract-warn{font-size:11.5px;color:var(--dsa-warn);background:#fbf4e7;border:1px solid #e7d2ac;border-radius:4px;padding:7px 10px;margin:0 0 10px}
 .dsa-root .dsa-import-meta{font-size:11.5px;color:var(--dsa-muted);margin:7px 0 0}
+.dsa-root .dsa-workflow-strip{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;font-size:11.5px;color:var(--dsa-muted);padding:9px 13px;margin-bottom:12px;border:1px dashed var(--dsa-line);border-radius:6px;background:#fbf8f1}
+.dsa-root .dsa-workflow-strip b{color:#1c4d6f}
+.dsa-root .dsa-folder-card{transition:box-shadow .15s ease,border-color .15s ease}
+.dsa-root .dsa-folder-card:hover{box-shadow:0 5px 18px rgba(28,77,111,.10);border-color:#9eb4c4}
+.dsa-root .dsa-doc-file{font-size:11px;color:var(--dsa-muted);overflow-wrap:anywhere}
+.dsa-root .dsa-graph-stage .dsa-graph-viewport{min-height:560px;background:#fbf8f1}
+.dsa-root .dsa-graph-stage .dsa-graph-viewport svg{width:100%;height:620px;max-width:100%}
 .dsa-main-shell{box-sizing:border-box;height:100%;width:100%;overflow-y:auto;overflow-x:hidden;padding:24px clamp(16px,3vw,40px) 46px;background:radial-gradient(ellipse at 50% -10%,#26363f 0%,#12181d 52%,#0b0f12 100%)}
 .dsa-main-shell>.dsa-root{max-width:1120px;margin:0 auto;box-shadow:0 18px 45px rgba(0,0,0,.28),inset 0 0 0 1px rgba(255,255,255,.45)}
 @media(max-width:850px){.dsa-main-shell{padding:14px 10px 34px}.dsa-main-shell>.dsa-root{border-radius:7px;padding:16px 15px 28px}}
@@ -315,6 +323,14 @@ window.__ModuleLoader__.load({
 .dsa-derivation-list .dsa-prose{font-size:12.9px;line-height:1.7;color:var(--dsa-ink)}
 .dsa-derivation-list .dsa-prose p{margin:.12em 0}
 .dsa-derivation-list .dsa-math-display{margin:6px 0;padding:7px 10px}
+.dsa-subpoints-block{margin:12px 0 8px;padding:12px 15px;background:#fcfaf4;border:1px solid var(--dsa-line-soft);border-left:3px solid #9c7a4b;border-radius:2px}
+.dsa-subpoints-block .dsa-kicker{color:#7d6038}
+.dsa-subpoints-list{list-style:none;margin:8px 0 0;padding:0;counter-reset:dsa-subpoint;display:flex;flex-direction:column;gap:9px}
+.dsa-subpoints-list>li{counter-increment:dsa-subpoint;position:relative;padding-left:34px;min-width:0}
+.dsa-subpoints-list>li::before{content:counter(dsa-subpoint,decimal-leading-zero);position:absolute;left:0;top:1px;display:inline-flex;align-items:center;justify-content:center;width:25px;height:21px;border:1px solid #d2bfa2;border-radius:3px;color:#7d6038;font:700 10px/1 Georgia,"Times New Roman",serif;background:#f8f1e3}
+.dsa-subpoints-list .dsa-prose{font-size:12.9px;line-height:1.78;color:var(--dsa-ink)}
+.dsa-subpoints-list .dsa-prose p{margin:.12em 0}
+.dsa-subpoints-list .dsa-math-display{margin:6px 0;padding:7px 10px}
 .dsa-kp .dsa-why .dsa-prose{display:inline;font-size:12.3px}
 .dsa-kp .dsa-why .dsa-prose p{display:inline;margin:0}
 .dsa-answer .dsa-why .dsa-prose{display:inline;font-size:12.3px}
@@ -471,35 +487,40 @@ window.__ModuleLoader__.load({
     // Import/reextract can take many minutes (local OCR + multiple model calls).
     // Submit a background job, receive 202 immediately, then poll short GETs.
     async function runBackgroundJob(path, payload, jobId, onProgress) {
-      const accepted = await api('POST', path, { ...payload, jobId, background: true })
-      if (accepted?.result) return accepted.result
-      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-      let misses = 0
-      let lastDetail = ''
-      for (;;) {
-        await wait(650)
-        let progress
-        try {
-          progress = (await api('GET', `/import-progress?jobId=${encodeURIComponent(jobId)}`))?.progress || null
-        } catch {
-          misses += 1
-          if (misses >= 18) throw new Error('暂时读不到后台任务进度，请刷新页面后重试；已导入的资料不会丢失。')
-          continue
-        }
-        if (!progress) {
-          misses += 1
-          if (misses >= 24) throw new Error('后台任务进度已失效（可能服务刚刚重启），请重新提交；此前已保存的资料不受影响。')
-          continue
-        }
-        misses = 0
-        if (progress.state === 'error' || progress.stage === 'error') {
-          throw new Error(progress.error || progress.detail || '后台任务未完成。')
-        }
-        if (progress.result) return progress.result
-        if (progress.detail && progress.detail !== lastDetail) {
-          lastDetail = progress.detail
+      ACTIVE_JOB_ID = jobId
+      try {
+        const accepted = await api('POST', path, { ...payload, jobId, background: true })
+        if (accepted?.result) return accepted.result
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+        let misses = 0
+        let lastDetail = ''
+        for (;;) {
+          await wait(650)
+          let progress
+          try {
+            progress = (await api('GET', `/import-progress?jobId=${encodeURIComponent(jobId)}`))?.progress || null
+          } catch {
+            misses += 1
+            if (misses >= 18) throw new Error('暂时读不到后台任务进度，请刷新页面后重试；已导入的资料不会丢失。')
+            continue
+          }
+          if (!progress) {
+            misses += 1
+            if (misses >= 24) throw new Error('后台任务进度已失效（可能服务刚刚重启），请重新提交；此前已保存的资料不受影响。')
+            continue
+          }
+          misses = 0
           onProgress?.(progress)
+          if (progress.state === 'cancelled' || progress.stage === 'cancelled') {
+            throw Object.assign(new Error('已停止提取，已保存的旧内容保持不变。'), { cancelled: true })
+          }
+          if (progress.state === 'error' || progress.stage === 'error') {
+            throw new Error(progress.error || progress.detail || '后台任务未完成。')
+          }
+          if (progress.result) return progress.result
         }
+      } finally {
+        if (ACTIVE_JOB_ID === jobId) ACTIVE_JOB_ID = ''
       }
     }
 
@@ -802,6 +823,16 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function SubpointsBlock({ items }) {
+      const ordinal = /^\s*(?:(?:细讲|要点|细节点|补充说明)\s*\d+\s*[：:、.\-]\s*|第?\s*\d+\s*[.)、:：]\s*|[-*•]\s*)/
+      const list = (Array.isArray(items) ? items : []).map((item) => String(item || '').trim().replace(ordinal, '')).filter(Boolean)
+      if (!list.length) return null
+      return h('section', { className: 'dsa-subpoints-block' },
+        h('div', { className: 'dsa-kicker' }, 'DETAILED NOTES / 细讲'),
+        h('ol', { className: 'dsa-subpoints-list' }, list.map((item, index) => h('li', { key: index }, h(Markdown, { text: item }))))
+      )
+    }
+
     function Spinner() {
       return h('span', { className: 'dsa-spinner', 'aria-hidden': 'true' })
     }
@@ -911,9 +942,14 @@ window.__ModuleLoader__.load({
     }
 
     function layoutGraph(points, edges) {
-      // Four subject "plates" stacked vertically. Each plate keeps its own
-      // chapters side by side, so the combined view stays readable instead of
-      // shrinking sixteen chapters into microscopic nodes.
+      // A larger canvas is intentional: every node owns a fixed caption cell
+      // (about 13 Chinese characters over two lines), so long labels never
+      // borrow space from their neighbours. Chapters are packed into rows
+      // instead of being squeezed into one horizontal line.
+      const CELL_W = 156
+      const ROW_STEP = 96
+      const BLOCK_GAP = 30
+      const ROW_GAP = 38
       const bySubject = new Map()
       points.forEach((p) => {
         const subject = subjectInfo(p.subject).id
@@ -925,114 +961,64 @@ window.__ModuleLoader__.load({
       })
       const ordered = [...bySubject.entries()].sort((a, b) => subjectInfo(a[0]).order - subjectInfo(b[0]).order)
       const maxChapters = Math.max(1, ...ordered.map(([, chapters]) => chapters.size))
-      const width = Math.max(920, maxChapters * 156)
-      const sidePad = 24
-      const bandTopPad = 84
-      const rowStep = 68
-      let cursorY = 10
+      const width = Math.max(1180, Math.min(1960, maxChapters * CELL_W))
+      const sidePad = 30
+      const available = width - sidePad * 2
+      let cursorY = 12
       const bands = []
       const groups = []
       const positions = new Map()
       const nodes = []
-      // A single dense subject (for example one complete textbook with five
-      // chapters and 27 canonical points) cannot put every chapter in one
-      // horizontal row without squeezing captions into each other. Pack its
-      // chapter blocks into rows, each with a guaranteed caption column width.
-      if (ordered.length === 1 && ordered[0][1].size > 3) {
-        const [subject, chapterMap] = ordered[0]
+      for (const [subject, chapterMap] of ordered) {
         const meta = subjectInfo(subject)
-        const cellW = 104
-        const blockGap = 12
-        const rowGap = 22
-        const available = width - sidePad * 2
         const blocks = [...chapterMap.entries()].map(([chapter, list]) => {
           const n = list.length
           const subcols = n > 8 ? 3 : n > 4 ? 2 : Math.max(1, n)
           const rows = Math.max(1, Math.ceil(n / subcols))
-          return { chapter, list, subcols, rows, width: subcols * cellW, height: 58 + (rows - 1) * rowStep + 38 }
+          return { chapter, list, subcols, rows, width: subcols * CELL_W, height: 84 + (rows - 1) * ROW_STEP }
         })
-        const rowsPacked = []
+        const packedRows = []
         for (const block of blocks) {
-          const current = rowsPacked[rowsPacked.length - 1]
-          if (current && current.width + blockGap + block.width <= available) {
+          const current = packedRows[packedRows.length - 1]
+          if (current && current.width + BLOCK_GAP + block.width <= available) {
             current.items.push(block)
-            current.width += blockGap + block.width
+            current.width += BLOCK_GAP + block.width
           } else {
-            rowsPacked.push({ items: [block], width: block.width })
+            packedRows.push({ items: [block], width: block.width })
           }
         }
         const bandTop = cursorY
         const bandGroups = []
-        let rowTop = bandTop + 52
-        for (const row of rowsPacked) {
-          let left = sidePad + (available - row.width) / 2
+        let rowTop = bandTop + 54
+        for (const row of packedRows) {
+          let left = sidePad + Math.max(0, (available - row.width) / 2)
           let rowHeight = 0
           for (const block of row.items) {
             const centerX = left + block.width / 2
-            const titleY = rowTop + 16
+            const titleY = rowTop + 17
             const group = { subject, chapter: block.chapter, list: block.list, centerX, titleY, colW: block.width, bandTop, bandHeight: 0 }
             bandGroups.push(group)
             groups.push(group)
             block.list.forEach((point, index) => {
               const col = Math.floor(index / block.rows)
               const rowIndex = index % block.rows
-              const x = left + cellW * (col + 0.5)
-              const y = rowTop + 58 + rowIndex * rowStep
+              const x = left + CELL_W * (col + 0.5)
+              const y = rowTop + 66 + rowIndex * ROW_STEP
               const key = pointKey(point)
               positions.set(key, { x, y })
-              nodes.push({ point, key, x, y, labelChars: Math.max(5, Math.min(16, Math.floor(cellW / 12))) })
+              nodes.push({ point, key, x, y, labelChars: 12 })
             })
             rowHeight = Math.max(rowHeight, block.height)
-            left += block.width + blockGap
+            left += block.width + BLOCK_GAP
           }
-          rowTop += rowHeight + rowGap
+          rowTop += rowHeight + ROW_GAP
         }
-        const bandHeight = rowTop - rowGap - bandTop + 12
+        const bandHeight = rowTop - ROW_GAP - bandTop + 14
         for (const group of bandGroups) group.bandHeight = bandHeight
         bands.push({ subject, meta, top: bandTop, chapters: bandGroups, colW: available, height: bandHeight, count: blocks.reduce((sum, block) => sum + block.list.length, 0) })
-        cursorY = bandTop + bandHeight + 14
-      } else
-      for (const [subject, chapterMap] of ordered) {
-        const meta = subjectInfo(subject)
-        const chapters = [...chapterMap.entries()]
-        const colW = (width - sidePad * 2) / Math.max(1, chapters.length)
-        let maxRows = 1
-        for (const [, list] of chapters) {
-          const n = list.length
-          // A small chapter (2–4 points) reads best as one horizontal row.
-          // Only larger chapters use a multi-column grid inside the chapter.
-          const subcols = n > 8 ? 3 : n > 4 ? 2 : Math.max(1, n)
-          maxRows = Math.max(maxRows, Math.ceil(n / Math.max(1, subcols)))
-        }
-        const band = {
-          subject, meta, top: cursorY, chapters: [], colW,
-          height: bandTopPad + maxRows * rowStep + 34,
-          count: chapters.reduce((sum, [, list]) => sum + list.length, 0),
-        }
-        chapters.forEach(([chapter, list], ci) => {
-          const centerX = sidePad + colW * (ci + 0.5)
-          const titleY = band.top + 49
-          const n = list.length
-          const subcols = n > 8 ? 3 : n > 4 ? 2 : Math.max(1, n)
-          const rows = Math.max(1, Math.ceil(n / subcols))
-          const subW = colW / subcols
-          const group = { subject, chapter, list, centerX, titleY, colW, bandTop: band.top, bandHeight: band.height }
-          groups.push(group)
-          band.chapters.push(group)
-          list.forEach((p, i) => {
-            const col = Math.floor(i / rows)
-            const row = i % rows
-            const x = centerX + subW * (col - (subcols - 1) / 2)
-            const y = band.top + bandTopPad + 30 + row * rowStep
-            const key = pointKey(p)
-            positions.set(key, { x, y })
-            nodes.push({ point: p, key, x, y, labelChars: Math.max(8, Math.min(20, Math.floor(subW / 10.8))) })
-          })
-        })
-        bands.push(band)
-        cursorY += band.height + 14
+        cursorY = bandTop + bandHeight + 18
       }
-      const height = Math.max(280, cursorY + 6)
+      const height = Math.max(360, cursorY + 8)
       const degree = new Map()
       for (const edge of edges) {
         degree.set(edge.fromKey, (degree.get(edge.fromKey) || 0) + 1)
@@ -1264,7 +1250,7 @@ window.__ModuleLoader__.load({
             strokeDasharray: style.dash || undefined,
             strokeLinecap: 'round',
             markerEnd: style.marker ? `url(#${style.marker})` : undefined,
-            opacity: dimmed ? 0.1 : incident ? 0.95 : 0.58,
+            opacity: dimmed ? 0.06 : incident ? 0.95 : hoveredKey ? 0.12 : 0.32,
           }))
         } else {
           svgChildren.push(h('line', {
@@ -1277,7 +1263,7 @@ window.__ModuleLoader__.load({
             strokeWidth: incident ? style.strokeWidth + 0.65 : style.strokeWidth,
             strokeDasharray: style.dash || undefined,
             markerEnd: style.marker ? `url(#${style.marker})` : undefined,
-            opacity: dimmed ? 0.1 : incident ? 0.95 : 0.58,
+            opacity: dimmed ? 0.06 : incident ? 0.95 : hoveredKey ? 0.12 : 0.32,
           }))
         }
       })
@@ -1332,7 +1318,7 @@ window.__ModuleLoader__.load({
             y: labelY + li * 13,
             textAnchor: 'middle',
             fill: isActive ? meta.color : 'var(--dsa-ink)',
-            fontSize: '11',
+            fontSize: '11.5',
             fontWeight: isActive ? '700' : '500',
           }, line))
         ))
@@ -1384,6 +1370,7 @@ window.__ModuleLoader__.load({
               activePoint.docTitle ? h('span', {}, `来自《${activePoint.docTitle}》`) : null
             ),
             activePoint.definition ? h('div', { className: 'dsa-point-section' }, h('h4', {}, '定义 DEFINITION'), h(Markdown, { text: activePoint.definition })) : null,
+            activePoint.subpoints?.length ? h(SubpointsBlock, { items: activePoint.subpoints }) : null,
             activePoint.keyFormula ? h(FormulaBlock, { formula: activePoint.keyFormula }) : null,
             activePoint.derivation?.length ? h(DerivationBlock, { steps: activePoint.derivation }) : null,
             activePoint.why ? h('div', { className: 'dsa-point-section' }, h('h4', {}, '理解要点 WHY'), h('div', { style: { fontSize: '12.3px', color: 'var(--dsa-muted)' } }, h(Markdown, { text: activePoint.why }))) : null,
@@ -1468,10 +1455,10 @@ window.__ModuleLoader__.load({
         h('h3', {}, '还没有英语单词书'),
         h('p', {}, '导入英语单词书（CSV / TSV / Markdown 表格或每行“单词 + 释义”）后，这里会按你的设置生成每日背诵清单。')
       )
-      async function generate() {
+      async function generate(bookId = docId) {
         if (busy) return
         setBusy('generate'); setLocalError('')
-        try { await onGenerate({ docId: docId || 'all', count: Number(count), mode }) }
+        try { await onGenerate({ docId: bookId || 'all', count: Number(count), mode }) }
         catch (err) { setLocalError(err.message) }
         finally { setBusy('') }
       }
@@ -1489,7 +1476,7 @@ window.__ModuleLoader__.load({
         h('h3', {}, '今天背哪些词？'),
         h('p', {}, '自选词量，随机抽词优先复习未掌握词；顺序模式按书本词序推进到下一组。保留音标、词性和例句，不把英语单词强行画成逻辑关系图。'),
         h('div', { className: 'dsa-english-toolbar', style: { padding: '10px 0 0', marginBottom: '4px', background: 'transparent', border: 0 } },
-          h('label', {}, '单词书', h('select', { className: 'dsa-select', 'aria-label': '选择英语单词书', value: docId, onChange: (e) => setDocId(e.target.value) }, wordbooks.map((b) => h('option', { key: b.id, value: b.id }, `${b.title || b.name}（${b.words?.length || 0} 词）`)))),
+          h('label', {}, '单词书', h('select', { className: 'dsa-select', 'aria-label': '选择英语单词书', value: docId, onChange: (e) => { const bookId = e.target.value; setDocId(bookId); generate(bookId) } }, wordbooks.map((b) => h('option', { key: b.id, value: b.id }, `${b.title || b.name}（${b.words?.length || 0} 词）`)))),
           h('label', {}, '本次词量', h('input', { className: 'dsa-input', type: 'number', min: 1, max: 200, value: count, 'aria-label': '本次检测单词量', onChange: (e) => setCount(Math.max(1, Math.min(200, Number(e.target.value) || 1))) })),
           h('label', {}, '出词方式', h('select', { className: 'dsa-select', 'aria-label': '出词方式', value: mode, onChange: (e) => setMode(e.target.value) }, h('option', { value: 'random' }, '随机抽取'), h('option', { value: 'sequential' }, '按词序依次生成'))),
           h('button', { type: 'button', className: 'dsa-button primary', disabled: Boolean(busy) || !wordbooks.length, onClick: generate }, busy === 'generate' ? h(React.Fragment, {}, h(Spinner), '生成中…') : session ? '重新生成今日检测' : '生成今日检测')
@@ -2236,6 +2223,7 @@ window.__ModuleLoader__.load({
       const [depBusy, setDepBusy] = useState('')
       const [tab, setTab] = useState('library')
       const [busy, setBusy] = useState('')
+      const [jobProgress, setJobProgress] = useState(null)
       const [selectedId, setSelectedId] = useState('')
       const [importCommand, setImportCommand] = useState('')
       const [askCommand, setAskCommand] = useState('')
@@ -2375,12 +2363,10 @@ window.__ModuleLoader__.load({
               if (binary && file.size > Number(limits.uploadBytes || 80 * 1024 * 1024)) {
                 throw new Error(`「${file.name}」约 ${(file.size / 1024 / 1024).toFixed(1)} MB，超过单份 ${Math.round(Number(limits.uploadBytes || 80 * 1024 * 1024) / 1024 / 1024)} MB 上限，请拆分后导入。`)
               }
-              setNotice({ kind: 'info', text: `${position}${binary
-                ? `正在本机解析《${file.name}》（PDF / Office / 图片不走外部服务），并识别资料类型：英语单词书与题库会本地分流，其余资料交给 DSH 当前模型精读，请稍候…`
-                : `正在读取《${file.name}》并识别资料类型：英语单词书与题库会本地分流，其余资料交给 DSH 当前模型按预命令精读，请稍候…`}` })
+              setNotice({ kind: 'info', text: `${position}第一步 · 导入文件：${binary ? `正在本机解析《${file.name}》（PDF / Office / 图片不走外部服务）…` : `正在读取《${file.name}》原文…`} 本步只保存原文；稍后由你点击开始提取或整理词条。` })
               let payload
               if (binary) {
-                payload = { name: file.name, fileBase64: await fileToBase64(file), commandId: importCommand }
+                payload = { name: file.name, fileBase64: await fileToBase64(file), commandId: importCommand, defer: true }
               } else {
                 let content = ''
                 try {
@@ -2392,20 +2378,23 @@ window.__ModuleLoader__.load({
                 if (content.length > (limits.uploadChars || 3000000)) {
                   throw new Error(`文件有 ${content.length.toLocaleString()} 字符，超过单份 ${Number(limits.uploadChars || 3000000).toLocaleString()} 字符上限，请拆分后导入。`)
                 }
-                payload = { name: file.name, content, commandId: importCommand }
+                payload = { name: file.name, content, commandId: importCommand, defer: true }
               }
               // Long documents run as a background host job. POST only queues
               // work (HTTP 202); short progress GETs carry both updates and the
               // final result, so a slow OCR/model call cannot time out the UI.
               const jobId = `import-${Date.now().toString(36)}-${index}-${Math.random().toString(36).slice(2, 10)}`
               payload.jobId = jobId
+              setJobProgress({ jobId, docId: '', kind: 'import', fileName: file.name, stage: 'queued', detail: '正在导入文件…' })
               const res = await runBackgroundJob('/import', payload, jobId, (value) => {
+                setJobProgress({ jobId, docId: '', kind: 'import', fileName: file.name, ...value })
                 if (value.detail) setNotice({ kind: 'info', text: `${position}《${file.name}》${value.detail}` })
               })
               const doc = res.document
               setData((prev) => ({ ...prev, documents: [doc, ...(prev?.documents || [])] }))
               setSelectedId(doc.id)
-              setLibrarySubject(documentSubject(doc))
+              if (res.english && res.materialType !== 'wordbook') setLibrarySubject(documentSubject(doc))
+              else setLibrarySubject('')
               imported.push({ id: doc.id, title: doc.title, english: Boolean(res.english), materialType: res.materialType })
               if (res.english) {
                 const isWordbook = res.materialType === 'wordbook'
@@ -2416,6 +2405,10 @@ window.__ModuleLoader__.load({
                 if (total === 1) singleNotice = { kind: 'success', text }
                 if (isWordbook) setTab('library')
                 else { setPracticeSubject('english'); setTab('practice') }
+              } else if (res.pending) {
+                setTab('library')
+                const text = `《${doc.title}》已导入：原文 ${(doc.rawLength || 0).toLocaleString()} 字符已保存在本机。第一步导入完成，请点击「开始提取知识点」进入第二步。`
+                if (total === 1) singleNotice = { kind: 'success', text }
               } else {
                 setTab('library')
                 const warnings = res.extraction?.warnings || []
@@ -2443,6 +2436,7 @@ window.__ModuleLoader__.load({
             setError(`批量导入未完成：${failureText || '没有可导入的文件。'}`)
           }
         } finally {
+          setJobProgress(null)
           setBusy('')
         }
       }
@@ -2483,23 +2477,46 @@ window.__ModuleLoader__.load({
         if (!selectedDoc || busy) return
         setBusy('reextract')
         setError('')
-          setNotice({ kind: 'info', text: `正在用 DSH 当前模型重新精读《${selectedDoc.title || selectedDoc.name}》的已保存原文，按百科分支、公式推导与专属练习重新整理；已有原文与提取结果会保留到新结果完整返回。` })
+        const pendingExtraction = !selectedDoc.points?.length && selectedDoc.processingStatus === 'pending'
+        setNotice({ kind: 'info', text: pendingExtraction ? `第二步 · 提取知识点：开始处理《${selectedDoc.title || selectedDoc.name}》…` : `正在用 DSH 当前模型重新精读《${selectedDoc.title || selectedDoc.name}》的已保存原文；已有原文与提取结果会保留到新结果完整返回。` })
         try {
           const jobId = `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+          setJobProgress({ jobId, docId: selectedDoc.id, kind: pendingExtraction ? 'extract' : 'reextract', stage: 'queued', detail: '正在准备原文…' })
           const res = await runBackgroundJob('/documents/reextract', { docId: selectedDoc.id }, jobId, (value) => {
-            if (value.detail) setNotice({ kind: 'info', text: `重新精读《${selectedDoc.title || selectedDoc.name}》：${value.detail}` })
+            setJobProgress({ jobId, docId: selectedDoc.id, kind: pendingExtraction ? 'extract' : 'reextract', ...value })
+            if (value.detail) setNotice({ kind: 'info', text: pendingExtraction ? `第二步 · 处理《${selectedDoc.title || selectedDoc.name}》：${value.detail}` : `重新精读《${selectedDoc.title || selectedDoc.name}》：${value.detail}` })
           })
           applyState(res.state, false)
           if (res.assessment) setAssessment(res.assessment)
           const doc = res.document
+          if (res.english) {
+            const isWordbook = res.materialType === 'wordbook'
+            const count = isWordbook ? (doc.words?.length || 0) : (doc.questions?.length || 0)
+            setNotice({ kind: 'success', text: isWordbook ? `《${doc.title}》已拆分为 ${count} 个独立词条，可在知识图谱中按 A–Z 或随机排版背诵。` : `《${doc.title}》已整理为 ${count} 道英语练习题，已进入英语专项练习。` })
+            if (isWordbook) { setLibrarySubject('english'); setTab('library') }
+            else { setLibrarySubject(''); setPracticeSubject('english'); setTab('practice') }
+            return
+          }
           const large = doc.extraction?.large
           const chunkText = large?.mode === 'chunked-map-reduce' ? ` 长资料分块精读：${large.chunks} 段，成功 ${large.completedChunks} 段。` : ''
           setNotice({ kind: 'success', text: `《${doc.title}》重新精读完成：${doc.points.length} 个知识点、${doc.relations.length} 条显式关系、${doc.questions.length} 道专属练习。${chunkText}所有原书页码摘录、LaTeX 公式与能力口径已按新结构更新；上传本身仍不计能力分。` })
         } catch (err) {
-          setError(err.message)
-          setNotice(null)
+          if (err.cancelled) setNotice({ kind: 'info', text: err.message })
+          else { setError(err.message); setNotice(null) }
         } finally {
+          setJobProgress(null)
           setBusy('')
+        }
+      }
+
+      async function cancelActiveJob() {
+        const jobId = jobProgress?.jobId || ACTIVE_JOB_ID
+        if (!jobId) return
+        try {
+          await api('POST', '/jobs/cancel', { jobId })
+          setNotice({ kind: 'info', text: '已发出停止请求，正在停止当前提取任务…' })
+        } catch (err) {
+          setError(err.message)
         }
       }
 
@@ -2696,33 +2713,65 @@ window.__ModuleLoader__.load({
           )
         }
         if (!librarySubject) {
+          const pendingOf = (doc) => doc.processingStatus === 'pending' || (!doc.materialType && !(doc.points?.length) && !(doc.questions?.length) && !doc.model)
+          const kindLabel = (doc) => doc.materialType === 'wordbook' ? '英语单词书' : doc.materialType === 'qbank' ? '英语题库' : pendingOf(doc) ? '待提取' : `${subjectInfo(documentSubject(doc)).name} · 已提取`
+          const activeFor = (doc) => jobProgress && (jobProgress.docId === doc.id || (jobProgress.kind === 'import' && !jobProgress.docId))
+          const pendingSelected = selectedDoc && pendingOf(selectedDoc) ? selectedDoc : null
           return h('div', {},
             h('div', { className: 'dsa-subject-bar' },
-              h('div', {}, h('div', { className: 'dsa-kicker' }, 'LIBRARY / CHOOSE A SUBJECT'), h('h2', { style: { fontSize: '20px', margin: '1px 0 0', fontFamily: '"Noto Serif SC",Georgia,serif' } }, '先选学科，再看资料')),
-              h('span', { className: 'dsa-kicker' }, `共 ${documents.length} 份资料` )
+              h('div', {}, h('div', { className: 'dsa-kicker' }, 'LIBRARY / FILES & FOLDERS'), h('h2', { style: { fontSize: '20px', margin: '1px 0 0', fontFamily: '"Noto Serif SC",Georgia,serif' } }, '我的资料文件夹')),
+              h('span', { className: 'dsa-kicker' }, `共 ${documents.length} 份资料 · 导入后由你决定何时提取`)
             ),
-            h('div', { className: 'dsa-subject-home' }, SUBJECT_META.map((meta) => {
-              const docs = documents.filter((d) => documentSubject(d) === meta.id)
-              const points = docs.reduce((n, d) => n + (d.points?.length || 0), 0)
-              const words = docs.reduce((n, d) => n + (d.words?.length || 0), 0)
-              const quizz = docs.reduce((n, d) => n + (d.questions?.length || 0), 0)
-              const isEnglish = meta.id === 'english'
-              return h('button', { key: meta.id, type: 'button', className: 'dsa-subject-card', style: { '--subject': meta.color, '--soft': meta.soft }, onClick: () => {
-                setLibrarySubject(meta.id)
-                const first = documents.find((d) => documentSubject(d) === meta.id)
-                if (first) setSelectedId(first.id)
-              } },
-                h('span', { className: 'dsa-subject-mark' }, subjectGlyphSvg(meta.id, 23)),
-                h('div', {},
-                  h('div', { className: 'dsa-kicker' }, meta.latin),
-                  h('h3', {}, meta.name),
-                  h('p', {}, isEnglish
-                    ? (docs.length ? `英语资料 ${docs.length} 份：单词书 ${docs.filter((d) => d.materialType === 'wordbook').length} 本（${words} 词）、题库 ${docs.filter((d) => d.materialType === 'qbank').length} 个（${quizz} 题）。` : '暂无英语资料；导入单词书或题库后会自动分流。')
-                    : (docs.length ? `${docs.length} 份资料 · ${points} 个知识点 · ${quizz} 道练习。${meta.note}` : `暂无${meta.name}资料。${meta.note}`))
-                ),
-                h('span', { className: 'dsa-subject-card-count' }, h('b', {}, isEnglish ? words : points), h('small', {}, isEnglish ? '个单词' : '个知识点'))
+            h('div', { className: 'dsa-workflow-strip' },
+              h('span', {}, h('b', {}, '第一步'), ' 导入文件（保存原文）'),
+              h('span', {}, '→'),
+              h('span', {}, h('b', {}, '第二步'), ' 提取知识点（可随时停止、查看进度）'),
+              h('span', {}, '→'),
+              h('span', {}, h('b', {}, '分类'), ' 提取后自动识别数学 / 物理 / 英语 / 人工智能并归入学科')
+            ),
+            jobProgress ? h('div', { className: 'dsa-card', style: { padding: '12px 16px', marginBottom: '12px' } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', justifyContent: 'space-between' } },
+                h('div', {}, h(Spinner), ' ', h('b', {}, jobProgress.kind === 'import' ? '正在导入文件' : '正在提取知识点'), ' · ', jobProgress.detail || '处理中…'),
+                h('button', { type: 'button', className: 'dsa-button quiet small', onClick: cancelActiveJob }, '停止当前流程')
               )
-            }))
+            ) : null,
+            documents.length ? h('div', { className: 'dsa-folder-grid', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(250px,1fr))', gap: '12px' } }, documents.map((doc) => {
+              const pending = pendingOf(doc)
+              const running = activeFor(doc)
+              const active = selectedDoc?.id === doc.id
+              const words = doc.words?.length || 0
+              return h('article', { key: doc.id, className: `dsa-card dsa-folder-card${active ? ' active' : ''}`, style: { padding: '14px 16px', borderTop: active ? '3px solid #1c4d6f' : undefined } },
+                h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' } },
+                  h('span', { className: 'dsa-chip' }, kindLabel(doc)),
+                  pending ? h('span', { className: 'dsa-chip', style: { color: '#a56b20' } }, '原文已导入') : h('span', { className: 'dsa-chip accent' }, '已提取')
+                ),
+                h('h3', { style: { margin: '4px 0 3px', fontSize: '16px' } }, doc.title || doc.name),
+                h('div', { className: 'dsa-doc-file' }, doc.name || ''),
+                h('div', { className: 'dsa-doc-meta', style: { marginTop: '6px' } }, pending
+                  ? `${((doc.rawLength || 0) / 10000).toFixed(1)} 万字 · 等待提取`
+                  : `${doc.points?.length || 0} 知识点 · ${doc.questions?.length || 0} 题${words ? ` · ${words} 词` : ''}`),
+                running ? h('div', { style: { marginTop: '8px' } }, h(Spinner), ' ', doc.id === jobProgress.docId ? (doc.points?.length ? '重新精读中…' : '提取知识点中…') : '导入解析中…') : null,
+                h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px' } },
+                  pending ? h('button', { type: 'button', className: 'dsa-button primary small', disabled: Boolean(busy) || Boolean(running), onClick: () => { setSelectedId(doc.id); setTab('library') } }, '查看 / 开始提取') : h('button', { type: 'button', className: 'dsa-button primary small', onClick: () => { setSelectedId(doc.id); setLibrarySubject(documentSubject(doc) || 'other') } }, '打开文件夹'),
+                  !pending ? h('span', { className: 'dsa-kicker', style: { alignSelf: 'center' } }, formatTime(doc.createdAt)) : null
+                )
+              )
+            })) : null,
+            pendingSelected ? h('section', { className: 'dsa-card', style: { marginTop: '14px', padding: '18px 20px' } },
+              h('div', { className: 'dsa-kicker' }, 'STEP 02 / KNOWLEDGE EXTRACTION'),
+              h('h2', { style: { margin: '3px 0 6px', fontSize: '21px', fontFamily: '"Noto Serif SC",Georgia,serif' } }, pendingSelected.title || pendingSelected.name),
+              h('p', { style: { color: 'var(--dsa-muted)' } }, '文件已保存在本机。点击开始后，DSH 当前模型会读取原文、提取知识点与公式推导；长资料会分窗读取，失败窗口自动缩小重试。你可以随时停止，原文与此前任何学习记录都不会丢。'),
+              pendingSelected.extraction?.method || pendingSelected.rawLength ? h('div', { className: 'dsa-meta-line' }, h('span', {}, `解析方式：${pendingSelected.extraction?.method || 'text'}`), h('span', {}, `${(pendingSelected.rawLength || 0).toLocaleString()} 字符`)) : null,
+              pendingSelected.extraction?.warnings?.length ? h('div', { className: 'dsa-extract-warn' }, pendingSelected.extraction.warnings.join('；')) : null,
+              activeFor(pendingSelected) ? h('div', { style: { marginTop: '12px' } },
+                h('div', { style: { marginBottom: '8px' } }, h(Spinner), ' ', jobProgress?.detail || '正在提取…'),
+                (jobProgress?.total || 0) > 1 ? h('progress', { max: jobProgress.total, value: jobProgress.done || 0, style: { width: '100%', height: '10px' } }) : null,
+                h('div', { style: { marginTop: '8px', display: 'flex', gap: '8px', alignItems: 'center' } }, h('span', { className: 'dsa-kicker' }, '实时状态'), h('span', {}, `${jobProgress?.stage || 'queued'} · ${jobProgress?.done || 0}/${jobProgress?.total || 1}`), h('button', { type: 'button', className: 'dsa-button quiet small', onClick: cancelActiveJob }, '停止提取'))
+              ) : h('div', { style: { display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '12px' } },
+                h('button', { type: 'button', className: 'dsa-button primary', disabled: Boolean(busy), onClick: reextractSelected }, busy === 'reextract' ? h(React.Fragment, {}, h(Spinner), '正在启动提取…') : '开始提取知识点'),
+                h('button', { type: 'button', className: 'dsa-button quiet small', disabled: Boolean(busy), onClick: deleteSelected }, '移除文件')
+              )
+            ) : null
           )
         }
         const visibleDocuments = documents.filter((doc) => documentSubject(doc) === librarySubject)
@@ -2744,7 +2793,7 @@ window.__ModuleLoader__.load({
               ),
               h('button', { type: 'button', className: 'dsa-button quiet small', disabled: Boolean(busy), onClick: deleteSelected }, busy === 'delete' ? '删除中…' : '移除资料')
             ),
-            h(EnglishWordbookPanel, { documents: [selectedDoc], english, onPreference: updateEnglishPreference, onDailyGenerate: generateEnglishDaily, onDailyCheck: checkEnglishDaily })
+            h(EnglishWordbookPanel, { documents: documents.filter((d) => d.materialType === 'wordbook'), english, onPreference: updateEnglishPreference, onDailyGenerate: generateEnglishDaily, onDailyCheck: checkEnglishDaily })
           ))
         }
         if (selectedDoc?.materialType === 'qbank') {
@@ -2807,6 +2856,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'dsa-kp-name' }, point.name)
                   ),
                   point.definition ? h(Markdown, { text: point.definition }) : null,
+                  point.subpoints?.length ? h(SubpointsBlock, { items: point.subpoints }) : null,
                   point.keyFormula ? h(FormulaBlock, { formula: point.keyFormula }) : null,
                   point.derivation?.length ? h(DerivationBlock, { steps: point.derivation }) : null,
                   point.why ? h('div', { className: 'dsa-why' }, h('b', {}, '理解要点  '), h(Markdown, { text: point.why })) : null,
