@@ -3,6 +3,7 @@ import { closeSync, openSync } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { homedir, tmpdir } from 'node:os'
 import {
@@ -25,6 +26,7 @@ import {
   resolveCatalogUnit,
 } from './knowledge_catalog.js'
 import { enrichStudyDocument, locatePoint, pointPracticeKey } from './study_model.js'
+import { classifySubjectContent, resolveContentSubject } from './domain.js'
 import {
   normalizeEnglish,
     setEnglishPreferences,
@@ -49,10 +51,16 @@ const MAX_UPLOAD_BYTES = 80 * 1024 * 1024
 // can contain many catalog units per 1k characters; smaller reading windows
 // plus the per-window entry cap below prevent a single verbose response from
 // hitting max-tokens and losing the whole window.
-const DIRECT_IMPORT_CHARS = 12_000
-const CHUNK_TARGET_CHARS = 9_000
-const CHUNK_OVERLAP_CHARS = 450
+// Smaller windows leave headroom for a dense response's JSON. If a window is
+// still too dense for the model's output budget, the adaptive reader below
+// splits only that window into smaller ones and keeps the successful pieces.
+const DIRECT_IMPORT_CHARS = 9_000
+const CHUNK_TARGET_CHARS = 6_500
+const CHUNK_OVERLAP_CHARS = 350
 const CHUNK_CONCURRENCY = 3
+const CHUNK_MAX_POINTS = 6
+const CHUNK_MAX_QUESTIONS = 8
+const MIN_SPLIT_TARGET_CHARS = 1_800
 const MAX_COMMANDS = 16
 const MAX_DOCUMENTS = 100
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
@@ -260,6 +268,34 @@ function cleanModelOutput(text) {
   return String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
 }
 
+/**
+ * A JS string may contain lone UTF-16 surrogates (for example after a PDF/OCR
+ * source was cut in the middle of an emoji or a rare CJK character). JSON
+ * serializes those as invalid `\udxxx` escapes, which the model gateway rejects.
+ * Preserve valid pairs and replace only malformed units before sending.
+ */
+function makeWellFormedText(value) {
+  const text = String(value ?? '')
+  let output = ''
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = text.charCodeAt(index + 1)
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        output += text[index] + text[index + 1]
+        index += 1
+      } else {
+        output += '\uFFFD'
+      }
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      output += '\uFFFD'
+    } else {
+      output += text[index]
+    }
+  }
+  return output
+}
+
 async function generate(ctx, { system, prompt, kind }) {
   const llm = ctx.get('llm')
   if (!llm || typeof llm.stream !== 'function') throw new Error('DSH 模型服务尚未就绪，请稍后重试。')
@@ -281,14 +317,16 @@ async function generate(ctx, { system, prompt, kind }) {
     let output = ''
     let finish
     try {
+      const safeSystem = makeWellFormedText(system)
+      const safePrompt = makeWellFormedText(prompt)
       const stream = llm.stream({
         provider: route.provider,
         model: route.model,
         ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
         temperature: kind === 'import' ? 0.2 : 0.4,
         maxTokens,
-        system,
-        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        system: safeSystem,
+        messages: [{ role: 'user', content: [{ type: 'text', text: safePrompt }] }],
         signal: controller.signal,
       })
       for await (const chunk of stream) {
@@ -302,7 +340,9 @@ async function generate(ctx, { system, prompt, kind }) {
           continue
         }
         const detail = finish?.failure?.message || finish?.message || finish?.kind || '未知原因'
-        throw new Error(`模型未能完成输出（${clip(detail, 240)}）。请缩短资料或调高预设命令的输出约束后重试。`)
+        const failure = new Error(`模型未能完成输出（${clip(detail, 240)}）。请缩短资料或调高预设命令的输出约束后重试。`)
+        failure.code = finish?.kind === 'max-tokens' ? 'MODEL_OUTPUT_LIMIT' : 'MODEL_UNFINISHED'
+        throw failure
       }
       const text = cleanModelOutput(output)
       if (!text) throw new Error('模型没有返回可显示的文本，请稍后重试。')
@@ -317,7 +357,9 @@ async function generate(ctx, { system, prompt, kind }) {
       clearTimeout(timer)
     }
   }
-  throw new Error(cleanError(lastError))
+  const failure = new Error(cleanError(lastError))
+  if (lastError?.code) failure.code = lastError.code
+  throw failure
 }
 
 function extractionSystem(command) {
@@ -402,7 +444,7 @@ ${content}
  */
 function splitSourceIntoChunks(text, options = {}) {
   const source = String(text ?? '').replace(/\r\n?/g, '\n')
-  const target = Math.max(4000, Number(options.target) || CHUNK_TARGET_CHARS)
+  const target = Math.max(MIN_SPLIT_TARGET_CHARS, Number(options.target) || CHUNK_TARGET_CHARS)
   const overlap = Math.max(0, Math.min(Math.floor(target / 4), Number(options.overlap) || CHUNK_OVERLAP_CHARS))
   const directLimit = Math.max(target, Number(options.directLimit) || DIRECT_IMPORT_CHARS)
   if (source.length <= directLimit) return [{ index: 1, total: 1, start: 0, end: source.length, text: source.trim() }]
@@ -424,6 +466,13 @@ function splitSourceIntoChunks(text, options = {}) {
       if (boundary > start && boundary <= end) end = boundary
     }
     if (end <= start) end = Math.min(source.length, start + target)
+    // Never cut a UTF-16 surrogate pair in half. A lone surrogate in the
+    // prompt becomes an invalid JSON escape at the model gateway.
+    if (end < source.length) {
+      const code = source.charCodeAt(end)
+      const previous = source.charCodeAt(end - 1)
+      if (code >= 0xDC00 && code <= 0xDFFF && previous >= 0xD800 && previous <= 0xDBFF) end += 1
+    }
     const raw = source.slice(start, end)
     const leading = raw.length - raw.trimStart().length
     const trimmed = raw.trim()
@@ -433,6 +482,13 @@ function splitSourceIntoChunks(text, options = {}) {
     }
     if (end >= source.length) break
     start = Math.max(start + 1, end - overlap)
+    // Overlap boundaries are also potential chunk starts (including the
+    // adaptive child windows), so snap forward off the low half of a pair.
+    const startCode = source.charCodeAt(start)
+    if (startCode >= 0xDC00 && startCode <= 0xDFFF) {
+      const before = source.charCodeAt(start - 1)
+      if (before >= 0xD800 && before <= 0xDBFF) start += 1
+    }
   }
   return pieces.map((piece, index) => ({ ...piece, index: index + 1, total: pieces.length }))
 }
@@ -441,22 +497,23 @@ function extractionChunkSystem(command, fileName, chunk) {
   return `${extractionSystem(command)}
 
 【大型资料分片阅读协议】
-《${fileName}》较长，系统把它切成了 ${chunk.total} 个有少量重叠的连续片段。你本次只阅读第 ${chunk.index}/${chunk.total} 个片段。
+《${fileName}》较长，系统把它切成了 ${chunk.total} 个有少量重叠的连续片段。你本次只阅读${chunk.label || `第 ${chunk.index}/${chunk.total} 个片段`}（这不是从第一段重讲，只抽取本片段）。
 1. 只抽取本片段中确实有讲解内容、且能归入百科目录的条目；本片段没有展开的条目不要输出。不要凭记忆补全其他片段，也不要因为目录存在就硬凑。
-2. 本片段最多输出 10 个原文实际展开的规范条目，必须覆盖该片段内每个清晰可辨的小节；若候选超过 10 个，优先保留讲解最完整、彼此不同的条目，并在 summary 中列出未展开的标题，不要为了凑目录而输出。每个条目的 derivation 用 3–5 步写清关键推导即可，不要逐字抄写原文或重复同一公式。
+2. 本片段最多输出 ${CHUNK_MAX_POINTS} 个原文实际展开的规范条目，必须覆盖该片段内每个清晰可辨的小节；若候选超过 ${CHUNK_MAX_POINTS} 个，优先保留讲解最完整、彼此不同的条目，并在 summary 中列出未展开的标题，不要为了凑目录而输出。每个条目的 derivation 用 3–4 步写清关键推导即可，不要逐字抄写原文或重复同一公式。
 3. definition、keyFormula、derivation、why 仍按同一协议完整写出本片段能支持的内容。若同一公式或定理在本片段只讲到一部分，只写这部分；不要臆造缺失步骤。
 4. summary 用 80–140 字概括本片段讲了什么；title 可写本片段主题或留空，最终标题由汇总阶段决定。
-5. relations 只输出本片段中能确定的关系，端点仍用 unitId；questions 每个本片段输出的 point 至少 1 道专属题（最多 12 道），优先使用原文本节课后习题；单选给 options/correctOption。不得把题只关联到某一个点。没有 point 时返回空数组。
+5. relations 只输出本片段中能确定的关系，端点仍用 unitId；questions 每个本片段输出的 point 至少 1 道专属题，但本片段最多输出 ${CHUNK_MAX_QUESTIONS} 道，优先使用原文本节课后习题；单选给 options/correctOption。不得把题只关联到某一个点。没有 point 时返回空数组。
 6. 仍然只返回一个合法 JSON 对象；即使本片段是目录、习题或没有命中条目，也返回带 summary、points:[] 的合法 JSON。`
 }
 
 function extractionChunkUser(fileName, chunk) {
-  return `【大型资料分片】${fileName} · 第 ${chunk.index}/${chunk.total} 段（源文本字符 ${chunk.start}–${chunk.end}；相邻片段有 ${CHUNK_OVERLAP_CHARS} 字符重叠用于衔接）
+  const label = chunk.label ? `第 ${chunk.index} 段的缩小窗口 ${chunk.label.replace(/^.*?补读窗口\s*/, '')}` : `第 ${chunk.index}/${chunk.total} 段`
+  return `【大型资料分片】${fileName} · ${label}（源文本字符 ${chunk.start}–${chunk.end}；相邻片段有 ${chunk.overlap ?? CHUNK_OVERLAP_CHARS} 字符重叠用于衔接）
 【本片段正文开始】
 ${chunk.text}
 【本片段正文结束】
 
-请只根据本片段执行预命令、百科目录与输出协议，返回本片段的 JSON 结果。`
+请只根据本片段执行预命令、百科目录与输出协议，返回本片段的 JSON 结果。内容较长时优先保证 JSON 完整闭合，宁可精炼表述，不要省略必要字段，也不要输出片段之外的内容。`
 }
 
 function digestSystem() {
@@ -517,6 +574,162 @@ function coalesceMappedPoints(partials) {
   return result
 }
 
+function mergeIntervals(intervals) {
+  const sorted = intervals.map((item) => ({ ...item })).sort((a, b) => a.start - b.start || a.end - b.end)
+  const merged = []
+  for (const item of sorted) {
+    const last = merged[merged.length - 1]
+    if (last && item.start <= last.end) last.end = Math.max(last.end, item.end)
+    else merged.push(item)
+  }
+  return merged
+}
+
+function coversSource(base, intervals, source) {
+  const merged = mergeIntervals(intervals
+    .filter((item) => item.end > base.start && item.start < base.end)
+    .map((item) => ({ start: Math.max(base.start, item.start), end: Math.min(base.end, item.end) })))
+  let cursor = base.start
+  for (const item of merged) {
+    if (item.start > cursor && /\S/.test(source.slice(cursor, item.start))) return false
+    cursor = Math.max(cursor, item.end)
+    if (cursor >= base.end) return true
+  }
+  return cursor >= base.end || !(/\S/.test(source.slice(cursor, base.end)))
+}
+
+/**
+ * Adaptive map step. A normal window is one model call; if a dense window
+ * exceeds the model's output budget or returns malformed JSON, only that
+ * window is subdivided (with a small overlap) and its successful children
+ * cover the original text range. Other windows continue normally.
+ */
+async function extractAdaptivePartials(ctx, { fileName, command, tasks, content, report = () => {}, totalBase = tasks.length, completedBase = 0 }) {
+  const queue = tasks.map((task) => ({
+    ...task,
+    baseIndex: task.baseIndex ?? task.index,
+    depth: (task.depth || 0),
+    overlap: task.overlap ?? CHUNK_OVERLAP_CHARS,
+  }))
+  const baseByIndex = new Map(queue.map((task) => [task.baseIndex, task]))
+  const intervals = new Map(queue.map((task) => [task.baseIndex, []]))
+  const covered = new Set()
+  const successes = []
+  const leafErrors = []
+  let splits = 0
+  let order = 0
+  let chosenModel
+
+  async function worker() {
+    while (true) {
+      const task = queue.shift()
+      if (!task) return
+      const doneNow = () => completedBase + covered.size
+      report({
+        stage: 'map', done: doneNow(), total: totalBase,
+        detail: task.depth === 0
+          ? `正在分块精读第 ${task.baseIndex}/${totalBase} 段（${task.text.length} 字）…`
+          : `第 ${task.baseIndex} 段响应超出预算，正在读取更小窗口（${task.text.length} 字）…`,
+      })
+      let success
+      let lastFailure
+      for (let attempt = 0; attempt < 2 && !success; attempt += 1) {
+        try {
+          const chunkView = task.depth === 0
+            ? { index: task.baseIndex, total: totalBase, start: task.start, end: task.end, text: task.text, overlap: task.overlap }
+            : { index: task.baseIndex, total: totalBase, start: task.start, end: task.end, text: task.text, overlap: task.overlap, label: task.label }
+          const result = await generate(ctx, {
+            system: extractionChunkSystem(command, fileName, chunkView),
+            prompt: extractionChunkUser(fileName, chunkView),
+            kind: 'import',
+          })
+          const parsed = parseJsonFromModel(result.text)
+          if (!parsed) {
+            const invalid = new Error('模型分片输出不是有效 JSON')
+            invalid.code = 'INVALID_MODEL_JSON'
+            throw invalid
+          }
+          const normalized = normalizeStructured(parsed, fileName)
+          success = {
+            baseIndex: task.baseIndex, partStart: task.start, partEnd: task.end,
+            order: order++, depth: task.depth, parsed, normalized, model: result.model,
+          }
+          if (!chosenModel) chosenModel = result.model
+        } catch (error) {
+          lastFailure = error
+          const canSplitNow = ['MODEL_OUTPUT_LIMIT', 'INVALID_MODEL_JSON'].includes(error?.code)
+            && task.text.length >= MIN_SPLIT_TARGET_CHARS * 2
+            && task.depth < 4
+          if (canSplitNow) break
+          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 700))
+        }
+      }
+      if (success) {
+        successes.push(success)
+        const list = intervals.get(task.baseIndex)
+        list.push({ start: task.start, end: task.end })
+        const base = baseByIndex.get(task.baseIndex)
+        if (base && coversSource(base, list, content)) covered.add(task.baseIndex)
+        report({
+          stage: 'map', done: doneNow(), total: totalBase,
+          detail: `分块精读进度 ${doneNow()}/${totalBase}${task.depth > 0 ? '（已用较小窗口恢复）' : ''}。`,
+        })
+        continue
+      }
+      const recoverable = ['MODEL_OUTPUT_LIMIT', 'INVALID_MODEL_JSON'].includes(lastFailure?.code)
+        && task.text.length >= MIN_SPLIT_TARGET_CHARS * 2
+        && task.depth < 4
+      if (recoverable) {
+        const childTarget = Math.max(MIN_SPLIT_TARGET_CHARS, Math.floor(task.text.length / 2))
+        const childOverlap = Math.min(task.overlap, Math.floor(childTarget / 4))
+        const parts = splitSourceIntoChunks(task.text, { target: childTarget, overlap: childOverlap, directLimit: childTarget })
+        if (parts.length > 1) {
+          splits += 1
+          const children = parts.map((part, index) => ({
+            ...part,
+            index: task.baseIndex, total: totalBase, baseIndex: task.baseIndex,
+            depth: task.depth + 1, overlap: childOverlap,
+            start: task.start + part.start, end: task.start + part.end,
+            label: `第 ${task.baseIndex} 段的补读窗口 ${index + 1}/${parts.length}（${part.text.length} 字）`,
+          }))
+          queue.unshift(...children)
+          report({
+            stage: 'map', done: doneNow(), total: totalBase,
+            detail: `第 ${task.baseIndex} 段响应超出输出预算，已自动拆成 ${children.length} 个更小窗口继续读取…`,
+          })
+          continue
+        }
+      }
+      leafErrors.push({
+        baseIndex: task.baseIndex, start: task.start, end: task.end,
+        depth: task.depth, error: cleanError(lastFailure).slice(0, 240),
+      })
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(CHUNK_CONCURRENCY, Math.max(1, queue.length)) }, () => worker()))
+  successes.sort((a, b) => a.partStart - b.partStart || a.order - b.order)
+  const failedBases = [...new Set(leafErrors.map((item) => item.baseIndex))].filter((index) => !covered.has(index))
+  const failures = failedBases.map((baseIndex) => {
+    const parts = leafErrors.filter((item) => item.baseIndex === baseIndex)
+    const deepest = [...parts].sort((a, b) => b.depth - a.depth)[0]
+    return {
+      chunk: baseIndex,
+      error: deepest?.error || '模型未能返回该片段的有效结果',
+      failedParts: parts.map((item) => ({ start: item.start, end: item.end, error: item.error })),
+    }
+  })
+  return {
+    partials: successes.map((item) => ({
+      chunkIndex: item.baseIndex, parsed: item.parsed, normalized: item.normalized, model: item.model,
+    })),
+    failures,
+    coveredBaseIndices: [...covered],
+    splitCount: splits,
+    model: chosenModel,
+  }
+}
+
 /**
  * Map-reduce reading for long documents. Each chunk is extracted by the
  * currently selected DSH model in parallel (bounded), then the catalog entries
@@ -526,58 +739,12 @@ function coalesceMappedPoints(partials) {
 async function extractLongStructured(ctx, { fileName, content, command, report = () => {} }) {
   const chunks = splitSourceIntoChunks(content)
   const startedAt = Date.now()
-  const partials = []
-  const failures = []
-  let next = 0
-  let completed = 0
-  let lastError
-  let chosenModel
-
-  // A long document is worth reading even if one window fails. Each window is
-  // retried once; successful windows are retained and failures are reported.
-  async function worker() {
-    while (true) {
-      const at = next
-      next += 1
-      if (at >= chunks.length) return
-      const chunk = chunks[at]
-      report({
-        stage: 'map', done: completed, total: chunks.length,
-        detail: `正在分块精读第 ${chunk.index}/${chunks.length} 段（${completed} 段已完成）…`,
-      })
-      let success
-      let failureError
-      for (let attempt = 0; attempt < 2 && !success; attempt += 1) {
-        try {
-          const result = await generate(ctx, {
-            system: extractionChunkSystem(command, fileName, chunk),
-            prompt: extractionChunkUser(fileName, chunk),
-            kind: 'import',
-          })
-          const parsed = parseJsonFromModel(result.text)
-          if (!parsed) throw new Error('模型分片输出不是有效 JSON')
-          const normalized = normalizeStructured(parsed, fileName)
-          success = { chunkIndex: chunk.index, parsed, normalized, model: result.model }
-          if (!chosenModel) chosenModel = result.model
-        } catch (error) {
-          lastError = error
-          failureError = error
-          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 700))
-        }
-      }
-      if (success) partials.push(success)
-      else failures.push({ chunk: chunk.index, error: cleanError(failureError || lastError).slice(0, 240) })
-      completed += 1
-      report({
-        stage: 'map', done: completed, total: chunks.length,
-        detail: `分块精读进度 ${completed}/${chunks.length}${failures.length ? `，${failures.length} 段未成功` : ''}。`,
-      })
-    }
-  }
   report({ stage: 'map', done: 0, total: chunks.length, detail: `正在准备分块精读（共 ${chunks.length} 段，最多 ${CHUNK_CONCURRENCY} 段并行）…` })
-  await Promise.all(Array.from({ length: Math.min(CHUNK_CONCURRENCY, chunks.length) }, () => worker()))
-  if (!partials.length) throw new Error(`长资料分片提取全部失败：${cleanError(lastError)}`)
-  partials.sort((a, b) => a.chunkIndex - b.chunkIndex)
+  const adaptive = await extractAdaptivePartials(ctx, { fileName, command, tasks: chunks, content, report, totalBase: chunks.length })
+  const partials = adaptive.partials
+  const failures = adaptive.failures
+  const chosenModel = adaptive.model
+  if (!partials.length) throw new Error(`长资料分片提取全部失败：${failures[0]?.error || '模型未能返回有效结果'}`)
 
   const mergedPoints = coalesceMappedPoints(partials)
   const rawRelations = partials.flatMap((item) => {
@@ -641,13 +808,171 @@ async function extractLongStructured(ctx, { fileName, content, command, report =
     stats: {
       mode: 'chunked-map-reduce',
       chunks: chunks.length,
-      completedChunks: partials.length,
+      completedChunks: adaptive.coveredBaseIndices.length,
       failedChunks: failures,
+      adaptiveSplits: adaptive.splitCount,
       chunkTargetChars: CHUNK_TARGET_CHARS,
       overlapChars: CHUNK_OVERLAP_CHARS,
+      chunkMaxPoints: CHUNK_MAX_POINTS,
+      chunkMaxQuestions: CHUNK_MAX_QUESTIONS,
+      minSplitTargetChars: MIN_SPLIT_TARGET_CHARS,
       concurrency: Math.min(CHUNK_CONCURRENCY, chunks.length),
       elapsedMs: Date.now() - startedAt,
     },
+  }
+}
+
+function questionIdentity(question) {
+  return [
+    String(question?.question || '').replace(/\s+/g, ' ').trim().toLowerCase(),
+    String(question?.answer || '').replace(/\s+/g, ' ').trim().toLowerCase(),
+    (Array.isArray(question?.options) ? question.options : []).map((item) => String(item).replace(/\s+/g, ' ').trim().toLowerCase()).join('\u0001'),
+  ].join('\u0000')
+}
+
+/**
+ * Read only the windows that failed in an earlier map-reduce pass, then merge
+ * their normalized structures into the existing document. Existing point and
+ * question IDs stay intact so learning progress is never invalidated.
+ */
+async function repairFailedChunks(ctx, { fileName, content, command, document: original, report = () => {} }) {
+  const startedAt = Date.now()
+  const oldStats = original?.extraction?.large
+  if (!oldStats || !Array.isArray(oldStats.failedChunks) || !oldStats.failedChunks.length) {
+    throw badRequest('这份资料没有需要补齐的失败片段。')
+  }
+  const oldTarget = Number(oldStats.chunkTargetChars) || CHUNK_TARGET_CHARS
+  const oldOverlap = Number.isFinite(Number(oldStats.overlapChars)) ? Number(oldStats.overlapChars) : CHUNK_OVERLAP_CHARS
+  const baseChunks = splitSourceIntoChunks(content, { target: oldTarget, overlap: oldOverlap, directLimit: oldTarget })
+  const attempted = new Set(oldStats.failedChunks.map((item) => Number(item.chunk)).filter((index) => Number.isInteger(index)))
+  const tasks = baseChunks.filter((chunk) => attempted.has(chunk.index))
+  if (!tasks.length) throw badRequest('没有找到可以补齐的失败片段；原文分块方式可能已变化，请使用「重新精读」。')
+  const completedBase = Math.max(0, baseChunks.length - attempted.size)
+  report({ stage: 'map', done: completedBase, total: baseChunks.length, detail: `正在只补读 ${tasks.length} 个失败片段（成功片段保持不动）…` })
+  const repaired = await extractAdaptivePartials(ctx, {
+    fileName, command, tasks: tasks.map((chunk) => ({ ...chunk, baseIndex: chunk.index })),
+    content, report, totalBase: baseChunks.length, completedBase,
+  })
+  if (!repaired.partials.length) {
+    throw new Error(`补读仍未成功：${repaired.failures[0]?.error || '模型未能返回有效结果'}。原资料与已有学习记录保持不变。`)
+  }
+  const oldPoints = Array.isArray(original.points) ? original.points : []
+  const oldIdByUnit = new Map(oldPoints.filter((point) => point.unitId).map((point) => [point.unitId, point.id]))
+  const mergedRawPoints = coalesceMappedPoints([
+    { normalized: { points: oldPoints } },
+    ...repaired.partials.map((item) => ({ normalized: { points: item.normalized.points || [] } })),
+  ])
+  const oldRelations = Array.isArray(original.relations) ? original.relations : []
+  const oldQuestions = Array.isArray(original.questions) ? original.questions : []
+  let title = original.title
+  let subject = original.subject
+  let summary = original.summary
+  const newRawRelations = repaired.partials.flatMap((item) => {
+    const source = item.parsed.relations ?? item.parsed.edges
+    return Array.isArray(source) ? source : []
+  })
+  const newRawQuestions = repaired.partials.flatMap((item) => {
+    const source = item.parsed.questions ?? item.parsed.quizzes
+    return Array.isArray(source) ? source : []
+  })
+  const candidate = normalizeStructured({
+    title,
+    ...(subject ? { subject } : {}),
+    summary,
+    catalogVersion: CATALOG_VERSION,
+    organization: 'encyclopedia',
+    points: mergedRawPoints,
+    relations: [...oldRelations, ...newRawRelations],
+    questions: newRawQuestions,
+  }, fileName)
+  // Keep every old point ID. New points from repaired children receive normal
+  // fresh IDs and are subsequently linked by enrichStudyDocument.
+  const points = candidate.points.map((point) => {
+    const oldId = point.unitId ? oldIdByUnit.get(point.unitId) : undefined
+    return oldId ? { ...point, id: oldId } : point
+  })
+  const seenQuestions = new Set()
+  const questions = []
+  for (const question of [...oldQuestions, ...candidate.questions]) {
+    const key = questionIdentity(question)
+    if (seenQuestions.has(key)) continue
+    seenQuestions.add(key)
+    questions.push(question)
+  }
+  const covered = new Set(repaired.coveredBaseIndices)
+  const oldFailedKept = oldStats.failedChunks.filter((item) => !attempted.has(Number(item.chunk)))
+  const failedChunks = [...oldFailedKept, ...repaired.failures]
+  const warningPattern = /^第\s+(\d+)\s+段未能读取/
+  let otherWarnings = (Array.isArray(original.extraction?.warnings) ? original.extraction.warnings : []).filter((text) => {
+    const matched = warningPattern.exec(String(text))
+    return !matched || !attempted.has(Number(matched[1]))
+  })
+  const newWarnings = repaired.failures.map((failure) => `第 ${failure.chunk} 段未能读取（${failure.error}），其余片段已保留。`)
+  // A malformed Unicode character could also have broken the earlier
+  // whole-document digest. Once every chunk is present, retry that small call
+  // from the saved summaries so a repaired document no longer keeps a stale
+  // "titles/summary fell back" warning.
+  const hadDigestWarning = otherWarnings.some((text) => String(text).startsWith('全篇总览'))
+  if (failedChunks.length === 0 && hadDigestWarning) {
+    try {
+      report({ stage: 'synthesize', done: baseChunks.length, total: baseChunks.length, detail: '失败片段已补齐，正在重新生成全篇标题与摘要…' })
+      const repairedNotes = repaired.partials.map((item) => `第${item.chunkIndex}段（补回）：${clip(item.normalized.summary || item.normalized.title || '（本段无摘要）', 100)}`)
+      const notes = [`既有分篇摘要：${clip(String(original.summary || ''), 1600)}`, ...repairedNotes]
+      const digested = await generate(ctx, { system: digestSystem(), prompt: digestUser(fileName, notes), kind: 'import' })
+      const parsedDigest = parseJsonFromModel(digested.text)
+      if (parsedDigest) {
+        let refreshed = false
+        if (typeof parsedDigest.title === 'string' && parsedDigest.title.trim()) {
+          title = clip(parsedDigest.title.trim(), 140)
+          refreshed = true
+        }
+        const normalizedSubject = normalizeSubject(parsedDigest.subject)
+        if (normalizedSubject) {
+          subject = normalizedSubject
+          refreshed = true
+        }
+        if (typeof parsedDigest.summary === 'string' && parsedDigest.summary.trim()) {
+          summary = clip(parsedDigest.summary.trim(), 1800)
+          refreshed = true
+        }
+        if (refreshed) otherWarnings = otherWarnings.filter((text) => !String(text).startsWith('全篇总览'))
+      }
+    } catch {
+      // Keep the original transparent warning if the optional retry fails.
+    }
+  }
+  const warnings = [...new Set([...otherWarnings, ...newWarnings])].slice(0, 30)
+  const large = {
+    ...oldStats,
+    completedChunks: baseChunks.length - failedChunks.length,
+    failedChunks,
+    adaptiveSplits: (Number(oldStats.adaptiveSplits) || 0) + repaired.splitCount,
+    repairedAt: new Date().toISOString(),
+    lastRepair: {
+      attempted: attempted.size,
+      recovered: covered.size,
+      remaining: repaired.failures.length,
+      elapsedMs: Date.now() - startedAt,
+    },
+  }
+  const extraction = { ...(original.extraction || {}), warnings, large }
+  const document = enrichStudyDocument({
+    ...original,
+    updatedAt: new Date().toISOString(),
+    model: repaired.model || original.model,
+    title: candidate.title || title,
+    ...(candidate.subject || subject ? { subject: candidate.subject || subject } : {}),
+    summary: candidate.summary || summary,
+    points,
+    relations: candidate.relations,
+    questions,
+    rawText: content,
+    extraction,
+    note: undefined,
+  })
+  return {
+    document, model: repaired.model || original.model, extraction,
+    repairedChunks: covered.size, attemptedChunks: attempted.size, remainingChunks: repaired.failures.length,
   }
 }
 
@@ -850,6 +1175,7 @@ function normalizeStructured(parsed, fileName) {
   const acyclicRelations = relations.filter((relation) => relation.type !== '先修' || prerequisiteIds.has(relation.id))
   const rawQuestions = Array.isArray(parsed?.questions) ? parsed.questions : Array.isArray(parsed?.quizzes) ? parsed.quizzes : []
   const questions = []
+  const questionSeen = new Set()
   for (const raw of rawQuestions) {
     const obj = typeof raw === 'string' ? { question: raw } : raw
     if (!obj || typeof obj !== 'object') continue
@@ -861,6 +1187,13 @@ function normalizeStructured(parsed, fileName) {
     if (Number.isInteger(Number(rawCorrect)) && Number(rawCorrect) >= 0 && (options.length === 0 || Number(rawCorrect) < options.length)) correctOption = Number(rawCorrect)
     if (!answer && correctOption !== undefined && options[correctOption]) answer = options[correctOption]
     if (!stem || !answer) continue
+    const questionKey = [
+      stem.replace(/\s+/g, ' ').trim().toLowerCase(),
+      answer.replace(/\s+/g, ' ').trim().toLowerCase(),
+      options.map((item) => item.replace(/\s+/g, ' ').trim().toLowerCase()).join('\u0001'),
+    ].join('\u0000')
+    if (questionSeen.has(questionKey)) continue
+    questionSeen.add(questionKey)
     const linked = names.get(nameOf(obj.point ?? obj.kp ?? obj.knowledgePoint).toLowerCase()) || ''
     const sourcePage = Number.isInteger(Number(obj.sourcePage ?? obj.page)) && Number(obj.sourcePage ?? obj.page) > 0 ? Number(obj.sourcePage ?? obj.page) : undefined
     const sourceKindRaw = String(obj.sourceKind ?? obj.origin ?? '').trim().toLowerCase()
@@ -1083,6 +1416,49 @@ export function apply(ctx, config = {}) {
     importProgress.set(jobId, { ...progress, updatedAt: new Date().toISOString() })
   }
 
+  function startBackgroundJob(routePath, body, jobId, res) {
+    if (!jobId) return sendJson(res, 400, { ok: false, error: '后台任务缺少有效的 jobId。' })
+    if (importProgress.get(jobId)?.state === 'running') {
+      return sendJson(res, 409, { ok: false, error: '该后台任务仍在处理中，请继续等待原任务完成。' })
+    }
+    publishProgress(jobId, {
+      state: 'running', stage: 'queued', done: 0, total: 1,
+      detail: routePath === '/import' ? '已提交后台导入任务，正在准备解析…' : '已提交后台重新精读任务，正在准备原文…',
+    })
+    // Reply immediately.  A long import (OCR + multiple model calls) can take
+    // many minutes; keeping that work behind one HTTP POST lets browser/server
+    // request timeouts look like a disconnected plugin even though work goes on.
+    sendJson(res, 202, { ok: true, accepted: true, jobId })
+    const inner = { ...body, background: false, jobId }
+    const fakeReq = Readable.from([Buffer.from(JSON.stringify(inner))])
+    fakeReq.method = 'POST'
+    fakeReq.url = `${ROUTE}${routePath}`
+    fakeReq.headers = { 'content-type': 'application/json', host: '127.0.0.1' }
+    fakeReq.socket = {}
+    const capture = {
+      statusCode: 200, body: '',
+      writeHead(status) { this.statusCode = status; return this },
+      end(chunk) { if (chunk) this.body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk) },
+    }
+    setImmediate(async () => {
+      try {
+        await handle(fakeReq, capture)
+        let payload
+        try { payload = JSON.parse(capture.body) } catch { payload = null }
+        const current = importProgress.get(jobId) || {}
+        if (capture.statusCode >= 400 || !payload?.ok) {
+          const message = payload?.error || `后台任务失败（HTTP ${capture.statusCode}）。`
+          publishProgress(jobId, { ...current, state: 'error', stage: 'error', detail: message, error: message, result: undefined })
+        } else {
+          publishProgress(jobId, { ...current, state: 'done', stage: 'done', done: 1, total: 1, result: payload })
+        }
+      } catch (error) {
+        const message = cleanError(error)
+        publishProgress(jobId, { ...(importProgress.get(jobId) || {}), state: 'error', stage: 'error', detail: message, error: message })
+      }
+    })
+  }
+
   function enqueue(task) {
     const run = tail.then(task, task)
     tail = run.then(() => undefined, () => undefined)
@@ -1170,6 +1546,10 @@ export function apply(ctx, config = {}) {
         const jobId = String(url.searchParams.get('jobId') || '')
         return sendJson(res, 200, { ok: true, progress: /^(?:import-|study-)[A-Za-z0-9_-]{6,90}$/.test(jobId) ? importProgress.get(jobId) || null : null })
       }
+      if (req.method === 'GET' && sub === '/dependencies') {
+        const checked = await runPython('extract_docs.py', ['--check-deps'], 30_000)
+        return sendJson(res, 200, { ok: true, dependencies: checked.report })
+      }
       if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '不支持的请求方法。' })
       if (!/^application\/json\b/i.test(String(req.headers?.['content-type'] || ''))) {
         return sendJson(res, 415, { ok: false, error: '请求必须使用 application/json。' })
@@ -1179,6 +1559,10 @@ export function apply(ctx, config = {}) {
         : 2_500_000
       const body = await readJsonBody(req, bodyLimit)
 
+      if (sub === '/dependencies/install') {
+        const installed = await runPython('extract_docs.py', ['--install-deps'], 300_000)
+        return sendJson(res, 200, { ok: true, dependencies: installed.report })
+      }
       if (sub === '/commands') {
         const commands = validateCommands(body.commands)
         const saved = await enqueue(async () => {
@@ -1335,6 +1719,7 @@ export function apply(ctx, config = {}) {
         const requestedJobId = typeof body.jobId === 'string' ? body.jobId : ''
         const jobId = /^(?:import-|study-)[A-Za-z0-9_-]{6,90}$/.test(requestedJobId) ? requestedJobId : undefined
         const report = (progress) => publishProgress(jobId, progress)
+        if (body.background === true) return startBackgroundJob('/import', body, jobId, res)
         try {
         const originalName = basename(String(body.name || '未命名资料').replace(/\\/g, '/'))
         const fileName = clip(originalName.replace(/[\\/:*?"<>|]/g, '_').trim(), 180) || '未命名资料'
@@ -1447,6 +1832,15 @@ export function apply(ctx, config = {}) {
           structured = parsed ? normalizeStructured(parsed, fileName) : undefined
           report({ stage: 'finish', done: 1, total: 1, detail: '模型阅读完成，正在整理并保存…' })
         }
+        if (structured) {
+          // The model label is only a fallback.  The actual imported text is
+          // classified first, so language/title cannot route an English-written
+          // calculus book into the English-learning subject.
+          const routing = resolveContentSubject(content, normalizeSubject(structured.subject))
+          structured.subject = routing.subject === 'general' ? undefined : routing.subject
+          structured.subjectSource = routing.source
+          structured.subjectEvidence = { scores: routing.scores, share: routing.share, ratio: routing.ratio, evidence: routing.evidence, declared: routing.declared }
+        }
         if (extraction) {
           extraction.warnings = [...(extraction.warnings || []), ...largeWarnings].slice(0, 20)
           if (largeMeta) extraction.large = largeMeta
@@ -1466,7 +1860,11 @@ export function apply(ctx, config = {}) {
           commandTitle: command.title,
           model: result.model,
           title: structured?.title || fileName.replace(/\.[^.]+$/, '') || '未命名资料',
-          ...(structured?.subject ? { subject: structured.subject } : {}),
+          ...(structured?.subject && structured.subject !== 'general' ? {
+            subject: structured.subject,
+            subjectSource: structured.subjectSource,
+            subjectEvidence: structured.subjectEvidence,
+          } : {}),
           summary: structured ? structured.summary : clip(result.text, 4200),
           ...(structured?.catalogVersion ? { catalogVersion: structured.catalogVersion, organization: structured.organization } : {}),
           points: structured?.points || [],
@@ -1501,6 +1899,7 @@ export function apply(ctx, config = {}) {
         const requestedJobId = typeof body.jobId === 'string' ? body.jobId : ''
         const jobId = /^(?:import-|study-)[A-Za-z0-9_-]{6,90}$/.test(requestedJobId) ? requestedJobId : undefined
         const report = (progress) => publishProgress(jobId, progress)
+        if (body.background === true) return startBackgroundJob('/documents/reextract', body, jobId, res)
         try {
           const docId = String(body.docId || '')
           const before = await readState()
@@ -1537,6 +1936,12 @@ export function apply(ctx, config = {}) {
             report({ stage: 'finish', done: 1, total: 1, detail: '重新精读完成，正在重新整合知识点、关系、公式与专属题…' })
           }
           if (!structured || !structured.points?.length) throw badRequest('模型本次未返回可用的百科知识点结构，原资料与学习证据保持不变，请稍后重试。')
+          {
+            const routing = resolveContentSubject(content, normalizeSubject(structured.subject || original.subject))
+            structured.subject = routing.subject === 'general' ? undefined : routing.subject
+            structured.subjectSource = routing.source
+            structured.subjectEvidence = { scores: routing.scores, share: routing.share, ratio: routing.ratio, evidence: routing.evidence, declared: routing.declared }
+          }
           const extraction = { method: 'text', metadata: { format: 'text', characters: content.length, truncated: false }, ...(original.extraction || {}) }
           extraction.warnings = [...new Set([...(Array.isArray(extraction.warnings) ? extraction.warnings : []), ...largeWarnings])].slice(0, 20)
           if (largeMeta || extraction.large) extraction.large = largeMeta || { ...(extraction.large || {}), reextracted: true }
@@ -1548,6 +1953,8 @@ export function apply(ctx, config = {}) {
             model: result.model || original.model,
             title: structured.title || original.title || fileName.replace(/\.[^.]+$/, ''),
             subject: structured.subject || original.subject,
+            subjectSource: structured.subjectSource || original.subjectSource,
+            subjectEvidence: structured.subjectEvidence || original.subjectEvidence,
             summary: structured.summary || original.summary,
             catalogVersion: structured.catalogVersion,
             organization: structured.organization,
@@ -1570,6 +1977,52 @@ export function apply(ctx, config = {}) {
           return sendJson(res, 200, {
             ok: true, document: publicDocument(saved.doc), state: publicState(saved.state),
             assessment: buildAbilityReport(saved.state), model: saved.doc.model, extraction,
+          })
+        } catch (error) {
+          report({ stage: 'error', done: 0, total: 1, detail: cleanError(error) })
+          throw error
+        } finally {
+          if (jobId) {
+            const timer = setTimeout(() => importProgress.delete(jobId), 120_000)
+            if (typeof timer.unref === 'function') timer.unref()
+          }
+        }
+      }
+      if (sub === '/documents/retry-failed') {
+        const requestedJobId = typeof body.jobId === 'string' ? body.jobId : ''
+        const jobId = /^(?:import-|study-)[A-Za-z0-9_-]{6,90}$/.test(requestedJobId) ? requestedJobId : undefined
+        const report = (progress) => publishProgress(jobId, progress)
+        if (body.background === true) return startBackgroundJob('/documents/retry-failed', body, jobId, res)
+        try {
+          const docId = String(body.docId || '')
+          const before = await readState()
+          const original = before.documents.find((item) => item.id === docId)
+          if (!original) throw badRequest('这份资料已不存在，请刷新后重试。')
+          if (original.materialType === 'wordbook' || original.materialType === 'qbank') throw badRequest('英语单词书与题库由本地结构识别，不需要模型补读。')
+          const content = typeof original.rawText === 'string' ? original.rawText.replace(/^\uFEFF/, '').trim() : ''
+          if (!content) throw badRequest('这份资料没有保存可重读的原文。')
+          const command = before.commands.find((c) => c.scope === 'import' && c.id === original.commandId)
+            || before.commands.find((c) => c.scope === 'import' && c.id === body.commandId)
+            || before.commands.find((c) => c.scope === 'import')
+          if (!command) throw badRequest('没有可用的导入预命令，请先在「预命令」中创建。')
+          const repaired = await repairFailedChunks(ctx, {
+            fileName: original.name || `${original.title || '资料'}.txt`,
+            content, command, document: original, report,
+          })
+          const saved = await enqueue(async () => {
+            const state = await readState()
+            const index = state.documents.findIndex((item) => item.id === docId)
+            if (index < 0) throw badRequest('这份资料在补读期间已被移除，结果没有保存。')
+            state.documents[index] = repaired.document
+            await writeState(state)
+            return { doc: repaired.document, state }
+          })
+          const remainingText = repaired.remainingChunks ? `，仍有 ${repaired.remainingChunks} 段未成功` : '，失败片段已全部恢复'
+          report({ stage: 'done', done: saved.doc.points.length, total: saved.doc.points.length, detail: `《${saved.doc.title}》补齐完成：补回 ${repaired.repairedChunks}/${repaired.attemptedChunks} 段${remainingText}。` })
+          return sendJson(res, 200, {
+            ok: true, document: publicDocument(saved.doc), state: publicState(saved.state),
+            assessment: buildAbilityReport(saved.state), model: repaired.model, extraction: repaired.extraction,
+            repairedChunks: repaired.repairedChunks, attemptedChunks: repaired.attemptedChunks, remainingChunks: repaired.remainingChunks,
           })
         } catch (error) {
           report({ stage: 'error', done: 0, total: 1, detail: cleanError(error) })
@@ -1672,14 +2125,20 @@ export const __test = {
   splitSourceIntoChunks,
   coalesceMappedPoints,
   extractLongStructured,
+  extractAdaptivePartials,
+  repairFailedChunks,
   CHUNK_TARGET_CHARS,
   CHUNK_OVERLAP_CHARS,
   DIRECT_IMPORT_CHARS,
   answerSystem,
   answerUser,
   cleanModelOutput,
+  makeWellFormedText,
+  generate,
   cleanError,
   normalizeSubject,
+  classifySubjectContent,
+  resolveContentSubject,
   classifyMaterial,
   normalizeAbility,
   setAbilityTarget,

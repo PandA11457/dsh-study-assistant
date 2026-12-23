@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, __test } from '../index.js'
 
-const { splitSourceIntoChunks, coalesceMappedPoints } = __test
+const { splitSourceIntoChunks, coalesceMappedPoints, makeWellFormedText } = __test
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function fakeCtx(llm) {
@@ -63,6 +63,13 @@ function streamReply(reply, delayMs = 0) {
   })()
 }
 
+function truncatedReply(partial) {
+  return (async function* () {
+    yield { type: 'text-delta', text: partial }
+    yield { type: 'finish', reason: { kind: 'max-tokens' } }
+  })()
+}
+
 test('chunk planner preserves all source text, overlaps windows and prefers paragraph boundaries', () => {
   const source = longSource()
   const chunks = splitSourceIntoChunks(source, { target: 5000, overlap: 300, directLimit: 8000 })
@@ -84,6 +91,40 @@ test('chunk planner preserves all source text, overlaps windows and prefers para
   }
   assert.equal(coveredUntil, source.length, 'the tail of the source is included')
   assert.equal(splitSourceIntoChunks('很短的资料', { target: 5000, overlap: 300, directLimit: 8000 }).length, 1)
+})
+
+test('chunk boundaries never split UTF-16 surrogate pairs and prompts can sanitize malformed units', async () => {
+  const target = 2000
+  const overlap = 101
+  const source = 'a'.repeat(target - 1) + '😀' + 'b'.repeat(target - 1 + overlap - 1) + '𠀋' + 'c'.repeat(4500)
+  const chunks = splitSourceIntoChunks(source, { target, overlap, directLimit: target })
+  assert.ok(chunks.length >= 2)
+  const wellFormed = (text) => text.isWellFormed ? text.isWellFormed() : !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)
+  let coveredUntil = 0
+  for (const chunk of chunks) {
+    assert.ok(wellFormed(chunk.text), 'no chunk starts or ends with half of a surrogate pair')
+    assert.equal(chunk.text, source.slice(chunk.start, chunk.end).trim())
+    assert.ok(chunk.start <= coveredUntil)
+    assert.ok(chunk.end > coveredUntil)
+    coveredUntil = chunk.end
+  }
+  assert.equal(coveredUntil, source.length)
+  assert.equal(makeWellFormedText('A😀\uD800B\uDC00C'), 'A😀\uFFFDB\uFFFDC')
+
+  // The central model adapter must sanitize as a final defense even when a
+  // caller supplies raw user/OCR text rather than a chunk.
+  let seen
+  const result = await __test.generate({
+    get(service) {
+      if (service === 'llm') return { stream(options) { seen = options; return streamReply('{"title":"ok"}') } }
+      if (service === 'agentDefaultModel') return { currentSelection: () => ({ route: { provider: 'fake', model: 'well-formed' } }) }
+      return undefined
+    },
+  }, { system: '前缀\uD800', prompt: '正文😀\uDC00尾部', kind: 'other' })
+  assert.equal(JSON.parse(result.text).title, 'ok')
+  assert.equal(seen.system, '前缀\uFFFD')
+  assert.equal(seen.messages[0].content[0].text, '正文😀\uFFFD尾部')
+  assert.doesNotThrow(() => JSON.parse(JSON.stringify(seen.messages)))
 })
 
 test('catalog coalescing keeps one entry per unit and selects rich coherent fields independently', () => {
@@ -207,7 +248,7 @@ test('HTTP large import: parallel chunk reading, cross-chunk relations, digest, 
   assert.equal(state.limits.uploadChars, 3_000_000)
 })
 
-test('HTTP large import survives a failed chunk and reports a partial result honestly', async (t) => {
+test('HTTP large import survives an unrecoverable chunk error and reports a partial result honestly', async (t) => {
   let failedChunkCalls = 0
   const llm = {
     stream(options) {
@@ -216,7 +257,7 @@ test('HTTP large import survives a failed chunk and reports a partial result hon
         const index = Number(/第 (\d+)\/(\d+) 个片段/.exec(system)?.[1] || 1)
         if (index === 2) {
           failedChunkCalls += 1
-          return streamReply('这不是 JSON，只有解释文字。')
+          throw new Error('模拟模型服务暂时不可用')
         }
         const unitId = index % 2 ? 'math.calculus.derivative' : 'math.calculus.limits'
         return streamReply(JSON.stringify({
@@ -240,7 +281,167 @@ test('HTTP large import survives a failed chunk and reports a partial result hon
   assert.equal(stats.failedChunks.length, 1)
   assert.equal(stats.failedChunks[0].chunk, 2)
   assert.equal(stats.completedChunks, stats.chunks - 1)
-  assert.equal(failedChunkCalls, 2, 'a malformed model response is retried once')
+  assert.equal(failedChunkCalls, 2, 'a non-recoverable error is retried once')
   assert.ok(body.document.points.length >= 1)
   assert.ok(body.extraction.warnings.some((line) => /第 2 段未能读取/.test(line)))
+})
+
+test('adaptive large import splits only invalid-JSON or max-token windows and recovers their text', async (t) => {
+  const calls = []
+  const units = ['math.calculus.derivative', 'math.calculus.integral', 'math.calculus.limits']
+  const llm = {
+    stream(options) {
+      const system = String(options.system || '')
+      if (system.includes('大型资料分片阅读协议')) {
+        calls.push(options)
+        const root = /你本次只阅读第 (\d+)\/(\d+) 个片段/.exec(system)
+        const child = /补读窗口 (\d+)\/(\d+)/.exec(system)
+        if (root && Number(root[1]) === 2) return truncatedReply('{"summary":"输出被截断')
+        if (root && Number(root[1]) === 3) return streamReply('这不是合法 JSON')
+        const segment = root ? Number(root[1]) : 0
+        const part = child ? Number(child[1]) : 0
+        const unitId = root ? units[(segment - 1) % units.length] : (segment === 0 ? 'math.calculus.integral' : 'math.calculus.derivative')
+        return streamReply(JSON.stringify({
+          title: '自适应分片', subject: '数学', summary: `第 ${root ? segment : '恢复'} 片摘要。`, catalogVersion: __test.CATALOG_VERSION,
+          points: [{ unitId, definition: `片段 ${segment || part} 的定义。`, keyFormula: 'f\'(x)', derivation: ['写出条件。', '应用定理。', '得到结论。'], why: '要点。' }],
+          relations: [], questions: [{ type: '简答', question: `片段 ${segment || part} 的核心条件？`, answer: '条件成立。', explanation: '依据定义。', point: unitId }],
+        }))
+      }
+      if (system.includes('总览编辑')) return streamReply(JSON.stringify({ title: '自适应恢复的长讲义', subject: '数学', summary: '两个问题窗口被自动拆分恢复。' }))
+      throw new Error('unexpected prompt')
+    },
+  }
+  const api = await withServer(t, llm)
+  const response = await api.post('/import', { name: 'adaptive.md', content: longSource(), jobId: 'import-adaptive-test-1' })
+  const body = await response.json()
+  assert.equal(response.status, 200)
+  assert.equal(body.ok, true)
+  const stats = body.extraction.large
+  assert.equal(stats.completedChunks, stats.chunks)
+  assert.equal(stats.failedChunks.length, 0)
+  assert.ok(stats.adaptiveSplits >= 2, 'both an invalid-JSON window and a max-token window were split')
+  assert.ok(calls.length > stats.chunks, 'smaller child windows replaced the failed calls')
+  assert.ok(calls.some((call) => /补读窗口/.test(String(call.system))))
+  assert.ok(body.document.points.some((point) => point.unitId === 'math.calculus.integral'))
+  assert.ok(body.document.questions.length >= stats.chunks)
+  assert.ok(!body.extraction.warnings.some((line) => /未能读取/.test(line)))
+})
+
+test('retry-failed background job repairs only failed chunks while preserving IDs and existing content', async (t) => {
+  let mode = 'fail'
+  let failedCalls = 0
+  const units = ['math.calculus.derivative', 'math.calculus.integral', 'math.calculus.limits']
+  const llm = {
+    stream(options) {
+      const system = String(options.system || '')
+      if (system.includes('大型资料分片阅读协议')) {
+        const index = Number(/你本次只阅读第 (\d+)\/(\d+) 个片段/.exec(system)?.[1] || 1)
+        if (mode === 'fail' && index === 2) {
+          failedCalls += 1
+          throw new Error('服务暂时不可用')
+        }
+        const unitId = units[(index - 1) % units.length]
+        return streamReply(JSON.stringify({
+          title: '分片标题', subject: '数学', summary: `第 ${index} 段摘要。`, catalogVersion: __test.CATALOG_VERSION,
+          points: [{ unitId, definition: `第 ${index} 段对 ${unitId} 的定义。`, keyFormula: 'x', derivation: ['先写条件。', '再作推导。', '最后得结论。'], why: '要点。' }],
+          relations: [], questions: [{ type: '简答', question: `第 ${index} 段的核心条件？`, answer: '条件成立。', explanation: '由定义可得。', point: unitId }],
+        }))
+      }
+      if (system.includes('总览编辑')) return streamReply(JSON.stringify({ title: '可补读的长讲义', subject: '数学', summary: '其余片段已经成功，只有第二段等待补读。' }))
+      throw new Error('unexpected prompt')
+    },
+  }
+  const api = await withServer(t, llm)
+  const content = longSource()
+  const first = await (await api.post('/import', { name: 'repair-me.md', content, jobId: 'import-repair-seed' })).json()
+  assert.equal(first.extraction.large.failedChunks.length, 1)
+  assert.equal(failedCalls, 2)
+  const original = first.document
+  const oldPointIds = new Map(original.points.map((point) => [point.unitId, point.id]))
+  const oldQuestionIds = original.questions.map((question) => question.id)
+  const oldRelations = original.relations.length
+
+  mode = 'repair'
+  const jobId = 'import-repair-test-1'
+  const ack = await api.post('/documents/retry-failed', { docId: original.id, background: true, jobId })
+  assert.equal(ack.status, 202)
+  let progress
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    await sleep(30)
+    progress = (await api.get(`/import-progress?jobId=${jobId}`)).progress
+    if (progress?.result || progress?.state === 'error') break
+  }
+  assert.ok(progress?.result, progress?.error || 'repair job should return a result')
+  const repaired = progress.result
+  const stats = repaired.extraction.large
+  assert.equal(repaired.ok, true)
+  assert.equal(repaired.repairedChunks, 1)
+  assert.equal(repaired.remainingChunks, 0)
+  assert.equal(stats.failedChunks.length, 0)
+  assert.equal(stats.completedChunks, stats.chunks)
+  assert.equal(stats.lastRepair.recovered, 1)
+  assert.equal(repaired.document.id, original.id)
+  assert.ok(!repaired.extraction.warnings.some((line) => /第 2 段未能读取/.test(line)))
+  assert.ok(repaired.document.points.length >= original.points.length)
+  assert.ok(repaired.document.points.some((point) => point.unitId === 'math.calculus.integral'))
+  for (const [unitId, id] of oldPointIds) assert.equal(repaired.document.points.find((point) => point.unitId === unitId).id, id)
+  for (const id of oldQuestionIds) assert.ok(repaired.document.questions.some((question) => question.id === id))
+  assert.ok(repaired.document.questions.length > oldQuestionIds.length)
+  assert.ok(repaired.document.relations.length >= oldRelations)
+  assert.ok(repaired.document.questions.every((question) => question.pointId), 'old and new questions remain linked to points')
+  const state = await api.get('/state')
+  assert.equal(state.state.documents.length, 1)
+  assert.equal(state.state.documents[0].extraction.large.failedChunks.length, 0)
+  const again = await api.post('/documents/retry-failed', { docId: original.id })
+  assert.equal(again.status, 400)
+})
+
+test('background import acknowledges immediately and classifies an English-written calculus text as math', async (t) => {
+  let calls = 0
+  const llm = {
+    stream() {
+      calls += 1
+      const reply = {
+        title: 'English Calculus Notes', subject: '英语', catalogVersion: __test.CATALOG_VERSION,
+        summary: 'Derivatives, differentiation, integrals and the fundamental theorem of calculus, with matrices and probability distributions.',
+        points: [{
+          unitId: 'math.calculus.derivative', name: 'Derivative',
+          definition: 'A derivative is the limit of a difference quotient and measures instantaneous change.', keyFormula: "f'(x)=\\lim_{h\\to 0}\\frac{f(x+h)-f(x)}{h}",
+          derivation: ['Write the difference quotient and its conditions.', 'Take the limit and interpret its geometric meaning.', 'State the differentiability conditions.'],
+          why: 'Connects differentiation and integration through the fundamental theorem of calculus.', tags: ['derivative', 'limit'],
+        }],
+        relations: [], questions: [],
+      }
+      return streamReply(JSON.stringify(reply), 600)
+    },
+  }
+  const api = await withServer(t, llm)
+  const content = [
+    'Calculus notes. A derivative is defined by a limit; differentiation is its process.',
+    'Integrals, differentiation and integration are linked by the fundamental theorem of calculus.',
+    'Matrices, determinants, eigenvalues, vector spaces and linear algebra are also reviewed.',
+    'Probability distributions, random variables, expectation, hypothesis testing and regression analysis appear in the statistics appendix.',
+  ].join('\n')
+  const jobId = 'import-background-test-1'
+  const started = Date.now()
+  const ack = await api.post('/import', { name: 'english-math-notes.txt', content, commandId: 'import-deep', jobId, background: true })
+  const ackBody = await ack.json()
+  const elapsed = Date.now() - started
+  assert.equal(ack.status, 202)
+  assert.equal(ackBody.accepted, true)
+  assert.ok(elapsed < 550, `background acknowledgement should not wait for the model (took ${elapsed}ms)`)
+  let progress
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    await sleep(35)
+    progress = (await api.get(`/import-progress?jobId=${jobId}`)).progress
+    if (progress?.result || progress?.state === 'error') break
+  }
+  assert.ok(progress?.result, 'final result travels through the polling endpoint')
+  assert.equal(calls, 1)
+  assert.equal(progress.result.document.subject, 'math')
+  assert.equal(progress.result.document.subjectSource, 'content')
+  assert.equal(progress.result.document.points[0].subject, 'math')
+  const state = await api.get('/state')
+  assert.equal(state.state.documents.length, 1)
+  assert.equal(state.state.documents[0].subject, 'math')
 })

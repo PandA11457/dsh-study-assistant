@@ -8,6 +8,8 @@ model by index.js. No third-party API key or network request is used here.
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.metadata
 import json
 import logging
 import os
@@ -446,15 +448,101 @@ def extract(path: Path, name: str, max_chars: int) -> dict:
     }
 
 
+REQUIRED_PYTHON_PACKAGES = (
+    ("pypdf", "pypdf", "pypdf>=5.0"),
+    ("pypdfium2", "pypdfium2", "pypdfium2>=4.0"),
+    ("Pillow", "PIL", "Pillow>=10.0"),
+)
+
+
+def _ocr_capability() -> dict:
+    """Probe the optional Windows OCR runtime without opening a real document."""
+    if os.name != "nt" or not shutil.which("powershell"):
+        return {"available": False, "reason": "Windows 10/11 内置 OCR 仅在 Windows 上可用；当前系统只能读取文本层、Office 文档和文本类资料。", "languages": []}
+    script = r'''
+$ErrorActionPreference = "Stop"
+[void][Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$langs = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag })
+Write-Output ($langs -join ",")
+'''
+    try:
+        probe = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script],
+            capture_output=True, timeout=15,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {"available": False, "reason": f"Windows OCR 预检失败：{str(exc)[:160]}", "languages": []}
+    languages = [x.strip() for x in probe.stdout.decode("utf-8", errors="ignore").strip().split(",") if x.strip()]
+    if probe.returncode == 0 and languages:
+        return {"available": True, "reason": "Windows 内置 OCR 可用。", "languages": languages}
+    detail = probe.stderr.decode("utf-8", errors="ignore").strip().splitlines()
+    reason = detail[0][:160] if detail else "系统没有可用的 OCR 语言包，请在 Windows 设置中安装中文（简体）语言及光学字符识别组件。"
+    return {"available": False, "reason": reason, "languages": languages}
+
+
+def dependency_report() -> dict:
+    requirements = Path(__file__).with_name("requirements.txt")
+    packages = []
+    for dist, module, requirement in REQUIRED_PYTHON_PACKAGES:
+        item = {"id": dist, "module": module, "requirement": requirement, "installed": False, "version": ""}
+        try:
+            importlib.import_module(module)
+            item["installed"] = True
+            try:
+                item["version"] = importlib.metadata.version(dist)
+            except importlib.metadata.PackageNotFoundError:
+                item["version"] = ""
+        except Exception as exc:
+            item["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        packages.append(item)
+    ocr = _ocr_capability()
+    return {
+        "ready": all(item["installed"] for item in packages),
+        "python": {"executable": sys.executable, "version": sys.version.split()[0]},
+        "packages": packages,
+        "missing": [item["requirement"] for item in packages if not item["installed"]],
+        "ocr": ocr,
+        "requirements": str(requirements),
+        "installHint": f'"{sys.executable}" -m pip install -r "{requirements}"',
+    }
+
+
+def install_dependencies(timeout: int = 240) -> dict:
+    requirements = Path(__file__).with_name("requirements.txt")
+    if not requirements.is_file():
+        raise ExtractError("未找到 requirements.txt，无法自动安装预处理依赖。")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-r", str(requirements)],
+            capture_output=True, timeout=timeout,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ExtractError("下载预处理依赖超时。请检查网络后重试，或手动执行预检报告中的安装命令。") from exc
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip().splitlines()
+        raise ExtractError("自动安装预处理依赖失败：" + (tail[-1][:240] if tail else f"pip 退出码 {proc.returncode}"))
+    return dependency_report()
+
+
 def main() -> int:
     _arg_text()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=True)
-    parser.add_argument("--name", required=True)
+    parser.add_argument("--input")
+    parser.add_argument("--name")
     parser.add_argument("--max-chars", type=int, default=3_000_000)
+    parser.add_argument("--check-deps", action="store_true")
+    parser.add_argument("--install-deps", action="store_true")
     args = parser.parse_args()
     try:
-        result = extract(Path(args.input), args.name, max(2000, int(args.max_chars)))
+        if args.check_deps or args.install_deps:
+            report = install_dependencies() if args.install_deps else dependency_report()
+            result = {"ok": True, "report": report}
+        else:
+            if not args.input or not args.name:
+                parser.error("--input and --name are required unless --check-deps or --install-deps is used")
+            result = extract(Path(args.input), args.name, max(2000, int(args.max_chars)))
     except ExtractError as exc:
         result = {"ok": False, "error": str(exc)}
     except Exception as exc:  # never leak a traceback into the protocol stream

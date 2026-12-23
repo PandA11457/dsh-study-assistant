@@ -437,6 +437,13 @@ window.__ModuleLoader__.load({
 .dsa-exam-number-row label{font-size:12px;color:var(--dsa-muted);min-width:70px}
 .dsa-exam-number-row .dsa-select{flex:1;min-width:200px;max-width:520px}
 .dsa-exam-open-prompt{font:14.5px/1.95 Georgia,"Times New Roman","Noto Serif SC",serif;color:#1c2830;white-space:pre-wrap;overflow-wrap:anywhere}
+.dsa-deps-card{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:11px 15px;margin:0 0 12px;border:1px solid #d6b688;border-left:4px solid #ad6c2f;background:#fbf4e8;color:#4a3420}
+.dsa-deps-card.soft{border-color:#c9bea9;border-left-color:#89765c;background:#f8f3e9}
+.dsa-deps-copy{min-width:0}.dsa-deps-copy strong{display:block;font:600 13px/1.6 "Microsoft YaHei UI",sans-serif;margin:2px 0}
+.dsa-deps-copy p{margin:3px 0 0;font:12px/1.7 "Microsoft YaHei UI",sans-serif;overflow-wrap:anywhere}
+.dsa-deps-command{display:block;margin-top:4px;font:11px/1.6 Consolas,monospace;color:#625445;overflow-wrap:anywhere}
+.dsa-deps-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto;flex-wrap:wrap}
+@media(max-width:760px){.dsa-deps-card{align-items:flex-start;flex-direction:column}}
 @media(max-width:760px){.dsa-subject-home{grid-template-columns:1fr}}
 `
 
@@ -449,7 +456,7 @@ window.__ModuleLoader__.load({
           body: body === undefined ? undefined : JSON.stringify(body),
         })
       } catch {
-        throw new Error('无法连接 DSH 插件服务。请确认插件已启用，然后刷新页面重试。')
+        throw new Error('与学习档案服务的连接中断了。大文件已改为后台任务，通常不会因耗时长而断连；请刷新后重试，已保存的资料不会丢失。')
       }
       let payload
       try {
@@ -459,6 +466,41 @@ window.__ModuleLoader__.load({
       }
       if (!response.ok || payload?.ok === false) throw new Error(payload?.error || `请求失败（HTTP ${response.status}）`)
       return payload
+    }
+
+    // Import/reextract can take many minutes (local OCR + multiple model calls).
+    // Submit a background job, receive 202 immediately, then poll short GETs.
+    async function runBackgroundJob(path, payload, jobId, onProgress) {
+      const accepted = await api('POST', path, { ...payload, jobId, background: true })
+      if (accepted?.result) return accepted.result
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      let misses = 0
+      let lastDetail = ''
+      for (;;) {
+        await wait(650)
+        let progress
+        try {
+          progress = (await api('GET', `/import-progress?jobId=${encodeURIComponent(jobId)}`))?.progress || null
+        } catch {
+          misses += 1
+          if (misses >= 18) throw new Error('暂时读不到后台任务进度，请刷新页面后重试；已导入的资料不会丢失。')
+          continue
+        }
+        if (!progress) {
+          misses += 1
+          if (misses >= 24) throw new Error('后台任务进度已失效（可能服务刚刚重启），请重新提交；此前已保存的资料不受影响。')
+          continue
+        }
+        misses = 0
+        if (progress.state === 'error' || progress.stage === 'error') {
+          throw new Error(progress.error || progress.detail || '后台任务未完成。')
+        }
+        if (progress.result) return progress.result
+        if (progress.detail && progress.detail !== lastDetail) {
+          lastDetail = progress.detail
+          onProgress?.(progress)
+        }
+      }
     }
 
     function fileToBase64(file) {
@@ -1102,6 +1144,10 @@ window.__ModuleLoader__.load({
         setView({ zoom: 1, fx: 0.5, fy: 0.5 })
       }
       function onGraphPointerDown(event) {
+        // A node (circle or caption) is a selection target, not a drag handle.
+        // Capturing the pointer on the SVG here used to swallow clicks while
+        // zoomed in, leaving the explanation panel stuck on the old node.
+        if (event.target?.closest?.('[data-graph-node]')) return
         if (event.button !== 0 || view.zoom <= 1) return
         event.preventDefault()
         event.currentTarget.setPointerCapture?.(event.pointerId)
@@ -1148,7 +1194,9 @@ window.__ModuleLoader__.load({
       const viewportH = height / view.zoom
       const viewportX = clampGraphCenter(view.fx * width, viewportW, width) - viewportW / 2
       const viewportY = clampGraphCenter(view.fy * height, viewportH, height) - viewportH / 2
-      const activePoint = pointList.find((p) => pointKey(p) === (hoveredKey || selectedKey)) || pointList[0]
+      // Selection is explicit: hovering another node only previews relationship
+      // emphasis, it never takes ownership of the explanation panel.
+      const activePoint = pointList.find((p) => pointKey(p) === selectedKey) || pointList[0]
       const activeKey = pointKey(activePoint)
       const activeMeta = subjectInfo(activePoint.subject)
       const neighbors = new Set()
@@ -1258,13 +1306,24 @@ window.__ModuleLoader__.load({
         const labelY = y + r * (meta.shape === 'diamond' ? 1.27 : 1.06) + 12
         svgChildren.push(h('g', {
           key: `node${ni}`,
+          'data-graph-node': key,
+          role: 'button',
+          tabIndex: 0,
+          'aria-label': `${meta.name} · ${point.name}`,
           opacity: dim ? 0.3 : 1,
           style: { cursor: 'pointer' },
           onMouseEnter: () => setHoveredKey(key),
           onMouseLeave: () => setHoveredKey(''),
           onClick: () => setSelectedKey(key),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              setSelectedKey(key)
+            }
+          },
         },
           h('title', {}, `${meta.name} · ${point.name}`),
+          h('circle', { cx: x, cy: y, r: r + 6, fill: 'transparent' }),
           shape,
           isActive ? h('circle', { cx: x, cy: y, r: 2.5, fill: '#ffffff', opacity: 0.92, pointerEvents: 'none' }) : null,
           lines.map((line, li) => h('text', {
@@ -1275,7 +1334,6 @@ window.__ModuleLoader__.load({
             fill: isActive ? meta.color : 'var(--dsa-ink)',
             fontSize: '11',
             fontWeight: isActive ? '700' : '500',
-            pointerEvents: 'none',
           }, line))
         ))
       })
@@ -2174,6 +2232,8 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = useState(true)
       const [error, setError] = useState('')
       const [notice, setNotice] = useState(null)
+      const [dependencies, setDependencies] = useState(null)
+      const [depBusy, setDepBusy] = useState('')
       const [tab, setTab] = useState('library')
       const [busy, setBusy] = useState('')
       const [selectedId, setSelectedId] = useState('')
@@ -2219,8 +2279,34 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function checkDependencies() {
+        try {
+          const res = await api('GET', '/dependencies')
+          setDependencies(res.dependencies || null)
+        } catch {
+          // A background dependency probe must never block the study workspace.
+          setDependencies(null)
+        }
+      }
+
+      async function installDependencies() {
+        if (depBusy) return
+        setDepBusy('install')
+        setError('')
+        try {
+          const res = await api('POST', '/dependencies/install', {})
+          setDependencies(res.dependencies || null)
+          if (res.dependencies?.ready) setNotice({ kind: 'success', text: '预处理依赖已就绪，现在可以读取 PDF、Office 文档和图片。' })
+        } catch (err) {
+          setError(err.message)
+        } finally {
+          setDepBusy('')
+        }
+      }
+
       useEffect(() => {
         refresh()
+        checkDependencies()
       }, [])
 
       useEffect(() => {
@@ -2308,27 +2394,13 @@ window.__ModuleLoader__.load({
                 }
                 payload = { name: file.name, content, commandId: importCommand }
               }
-              // Long documents are read in chunks by the host. While the POST is
-              // in flight, poll the in-memory progress record for each file.
+              // Long documents run as a background host job. POST only queues
+              // work (HTTP 202); short progress GETs carry both updates and the
+              // final result, so a slow OCR/model call cannot time out the UI.
               const jobId = `import-${Date.now().toString(36)}-${index}-${Math.random().toString(36).slice(2, 10)}`
               payload.jobId = jobId
-              let finished = false
-              const pollProgress = async () => {
-                if (finished) return
-                try {
-                  const p = await api('GET', `/import-progress?jobId=${encodeURIComponent(jobId)}`)
-                  const value = p?.progress
-                  if (!finished && value && value.detail && value.stage !== 'done' && value.stage !== 'error') {
-                    setNotice({ kind: 'info', text: `${position}《${file.name}》${value.detail}` })
-                  }
-                } catch {}
-              }
-              const progressTimer = setInterval(pollProgress, 1000)
-              const firstPoll = setTimeout(pollProgress, 350)
-              const res = await api('POST', '/import', payload).finally(() => {
-                finished = true
-                clearInterval(progressTimer)
-                clearTimeout(firstPoll)
+              const res = await runBackgroundJob('/import', payload, jobId, (value) => {
+                if (value.detail) setNotice({ kind: 'info', text: `${position}《${file.name}》${value.detail}` })
               })
               const doc = res.document
               setData((prev) => ({ ...prev, documents: [doc, ...(prev?.documents || [])] }))
@@ -2414,23 +2486,8 @@ window.__ModuleLoader__.load({
           setNotice({ kind: 'info', text: `正在用 DSH 当前模型重新精读《${selectedDoc.title || selectedDoc.name}》的已保存原文，按百科分支、公式推导与专属练习重新整理；已有原文与提取结果会保留到新结果完整返回。` })
         try {
           const jobId = `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-          let finished = false
-          const pollProgress = async () => {
-            if (finished) return
-            try {
-              const p = await api('GET', `/import-progress?jobId=${encodeURIComponent(jobId)}`)
-              const value = p?.progress
-              if (!finished && value?.detail && value.stage !== 'done' && value.stage !== 'error') {
-                setNotice({ kind: 'info', text: `重新精读《${selectedDoc.title || selectedDoc.name}》：${value.detail}` })
-              }
-            } catch {}
-          }
-          const timer = setInterval(pollProgress, 1000)
-          const first = setTimeout(pollProgress, 350)
-          const res = await api('POST', '/documents/reextract', { docId: selectedDoc.id, jobId }).finally(() => {
-            finished = true
-            clearInterval(timer)
-            clearTimeout(first)
+          const res = await runBackgroundJob('/documents/reextract', { docId: selectedDoc.id }, jobId, (value) => {
+            if (value.detail) setNotice({ kind: 'info', text: `重新精读《${selectedDoc.title || selectedDoc.name}》：${value.detail}` })
           })
           applyState(res.state, false)
           if (res.assessment) setAssessment(res.assessment)
@@ -2438,6 +2495,32 @@ window.__ModuleLoader__.load({
           const large = doc.extraction?.large
           const chunkText = large?.mode === 'chunked-map-reduce' ? ` 长资料分块精读：${large.chunks} 段，成功 ${large.completedChunks} 段。` : ''
           setNotice({ kind: 'success', text: `《${doc.title}》重新精读完成：${doc.points.length} 个知识点、${doc.relations.length} 条显式关系、${doc.questions.length} 道专属练习。${chunkText}所有原书页码摘录、LaTeX 公式与能力口径已按新结构更新；上传本身仍不计能力分。` })
+        } catch (err) {
+          setError(err.message)
+          setNotice(null)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      async function repairSelectedFailedChunks() {
+        if (!selectedDoc || busy) return
+        const failedCount = Number(selectedDoc.extraction?.large?.failedChunks?.length) || 0
+        setBusy('repair')
+        setError('')
+        setNotice({ kind: 'info', text: `正在只补读《${selectedDoc.title || selectedDoc.name}》的 ${failedCount} 个失败片段；已成功的片段保持不动，原有点击记录与作答不会重置。` })
+        try {
+          const jobId = `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+          const res = await runBackgroundJob('/documents/retry-failed', { docId: selectedDoc.id }, jobId, (value) => {
+            if (value.detail) setNotice({ kind: 'info', text: `补读《${selectedDoc.title || selectedDoc.name}》：${value.detail}` })
+          })
+          applyState(res.state, false)
+          if (res.assessment) setAssessment(res.assessment)
+          const remaining = Number(res.remainingChunks) || 0
+          const resultText = remaining
+            ? `成功补回 ${res.repairedChunks || 0}/${res.attemptedChunks || 0} 个片段，仍有 ${remaining} 个片段未成功，可以稍后再次点击补齐。`
+            : '失败片段已全部恢复，原有知识点与作答记录保持不变。'
+          setNotice({ kind: remaining ? 'error' : 'success', text: `《${res.document?.title || selectedDoc.title}》补读完成：${resultText}` })
         } catch (err) {
           setError(err.message)
           setNotice(null)
@@ -2703,7 +2786,8 @@ window.__ModuleLoader__.load({
                 )
               ),
               h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' } },
-                h('button', { type: 'button', className: 'dsa-button primary small', title: '用 DSH 当前模型按最新版百科结构与公式推导标准重新整理这份资料', disabled: Boolean(busy) || !((selectedDoc.rawLength || selectedDoc.rawText?.length) > 0), onClick: reextractSelected }, busy === 'reextract' ? h(React.Fragment, {}, h(Spinner), '重新精读中…') : '重新精读 · 升级结构'),
+                (selectedDoc.extraction?.large?.failedChunks?.length || 0) > 0 ? h('button', { type: 'button', className: 'dsa-button primary small', title: '只补读上次失败的片段；自动缩小窗口并保留已成功的内容', disabled: Boolean(busy) || !((selectedDoc.rawLength || selectedDoc.rawText?.length) > 0), onClick: repairSelectedFailedChunks }, busy === 'repair' ? h(React.Fragment, {}, h(Spinner), '补读失败片段中…') : `补齐失败片段（${selectedDoc.extraction.large.failedChunks.length}）`) : null,
+                h('button', { type: 'button', className: `${selectedDoc.extraction?.large?.failedChunks?.length ? 'dsa-button quiet' : 'dsa-button primary'} small`, title: '用 DSH 当前模型按最新版百科结构与公式推导标准重新整理这份资料', disabled: Boolean(busy) || !((selectedDoc.rawLength || selectedDoc.rawText?.length) > 0), onClick: reextractSelected }, busy === 'reextract' ? h(React.Fragment, {}, h(Spinner), '重新精读中…') : '重新精读 · 升级结构'),
                 h('button', { type: 'button', className: 'dsa-button quiet small', disabled: Boolean(busy), onClick: deleteSelected }, busy === 'delete' ? '删除中…' : '移除资料')
               )
             ),
@@ -2861,7 +2945,20 @@ window.__ModuleLoader__.load({
         ),
         error ? h('div', { className: 'dsa-alert error', role: 'alert' }, h('span', {}, error), h('button', { type: 'button', className: 'dsa-alert-close', 'aria-label': '关闭错误提示', onClick: () => setError('') }, '×')) : null,
         notice ? h('div', { className: `dsa-alert ${notice.kind || 'info'}`, role: 'status' }, h('span', {}, notice.text), h('button', { type: 'button', className: 'dsa-alert-close', 'aria-label': '关闭提示', onClick: () => setNotice(null) }, '×')) : null,
-        loading ? h('div', { className: 'dsa-card dsa-loading' }, h('span', { className: 'dsa-spinner' }), '正在打开学习研究档案…') : h(React.Fragment, {},
+        dependencies && (!dependencies.ready || !dependencies.ocr?.available) ? h('section', { className: `dsa-card dsa-deps-card${dependencies.ready ? ' soft' : ''}`, role: 'status' },
+          h('div', { className: 'dsa-deps-copy' },
+            h('span', { className: 'dsa-kicker' }, 'PREPROCESSING / 本机预处理组件'),
+            h('strong', {}, dependencies.ready ? '文字与模型提取可用，OCR 图片读取未启用' : '还缺少本机文件解析组件'),
+            !dependencies.ready ? h('p', {}, `缺少 Python 包：${dependencies.missing?.join('、') || '未检测到预处理运行环境'}。点击右侧按钮会自动下载并安装到当前 Python；首次使用需要联网，安装完成后无需重复操作。`,
+              dependencies.installHint ? h('code', { className: 'dsa-deps-command' }, dependencies.installHint) : null) : null,
+            !dependencies.ocr?.available ? h('p', {}, `${dependencies.ocr?.reason || '当前系统无法使用 OCR。'} 文本层 PDF、Office 文档、文本资料与英语词书/题库仍可正常读取；扫描件和图片需要 Windows 10/11 及对应 OCR 语言组件。`) : null
+          ),
+          h('div', { className: 'dsa-deps-actions' },
+            !dependencies.ready ? h('button', { type: 'button', className: 'dsa-button primary', disabled: Boolean(depBusy), onClick: installDependencies }, depBusy === 'install' ? h(React.Fragment, {}, h(Spinner), '正在下载安装…') : '自动安装缺失依赖') : null,
+            h('button', { type: 'button', className: 'dsa-button quiet small', disabled: Boolean(depBusy), onClick: checkDependencies }, '重新检测')
+          )
+        ) : null,
+        loading ? h('div', { className: 'dsa-card dsa-loading' }, h('span', { className: 'dsa-spinner' }), '正在打开学习研究档案…') : h(React.Fragment, {}, 
           h('nav', { className: 'dsa-tabs', role: 'tablist', 'aria-label': '学习研究档案导航' }, tabs.map(([id, label, count]) => h('button', {
             key: id,
             type: 'button',

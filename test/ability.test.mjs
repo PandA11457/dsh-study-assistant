@@ -14,6 +14,8 @@ import {
   wilsonLowerBound,
   EVIDENCE_BREADTH_TARGETS,
 } from '../ability.js'
+import { classifySubjectContent, resolveContentSubject } from '../domain.js'
+import { detectEnglishMaterial } from '../english.js'
 
 test('four subjects expose distinct visual identities and four ordered target levels', () => {
   assert.equal(RUBRIC_VERSION, '2026.12.2')
@@ -37,16 +39,43 @@ test('four subjects expose distinct visual identities and four ordered target le
   assert.ok(english.find((l) => l.id === 'cet6').passScore > english.find((l) => l.id === 'cet4').passScore)
 })
 
-test('material classification prefers explicit labels, then title and domain evidence', () => {
+test('material classification uses subject content, not filename language or a title shortcut', () => {
   assert.equal(normalizeSubject('Mathematics'), 'math')
   assert.equal(normalizeSubject('人工智能'), 'ai')
   assert.equal(normalizeSubject('通用'), undefined)
   assert.equal(classifyMaterial({ title: '普通讲义', subject: '物理' }), 'physics')
-  assert.equal(classifyMaterial({ title: 'Python 基础', points: [] }), 'ai')
-  assert.equal(classifyMaterial({ title: '大学英语六级写作' }), 'english')
-  assert.equal(classifyMaterial({ title: '微积分入门' }), 'math')
+  // A title alone is not evidence. Programming syntax is not automatically AI.
+  assert.equal(classifyMaterial({ title: 'Python 基础', points: [] }), 'general')
+  assert.equal(classifyMaterial({ title: '大学英语六级写作' }), 'general')
+  assert.equal(classifyMaterial({ title: '微积分入门' }), 'general')
+  const calculusInEnglish = 'Calculus studies derivatives, integrals, limits and series. The fundamental theorem links differentiation and integration. Matrices, eigenvalues, probability distributions and hypothesis testing are also covered.'
+  assert.equal(classifySubjectContent(calculusInEnglish).subject, 'math')
+  assert.equal(resolveContentSubject(calculusInEnglish, 'english').subject, 'math')
+  assert.equal(resolveContentSubject('She walked through the quiet garden and remembered the summer afternoon. The novel explores memory, love and loss.', 'english').subject, 'general')
+  assert.equal(classifySubjectContent('Newton laws, momentum, kinetic energy, electric field, thermodynamics, quantum wave function and the Schrodinger equation.').subject, 'physics')
+  assert.equal(classifySubjectContent('Machine learning trains neural networks by gradient descent and backpropagation; overfitting is reduced with regularization.').subject, 'ai')
+  assert.equal(classifySubjectContent('English vocabulary with phonetic symbols, part of speech, grammar, reading comprehension and CET-6 exercises.').subject, 'english')
   assert.equal(classifyMaterial({ title: '跨学科讲义' }, { subject: '数学', name: '极限' }), 'math')
   assert.equal(classifyMaterial({ title: '读书笔记', summary: '没有学科线索' }), 'general')
+})
+
+test('English material routing follows content structure; an English-written calculus quiz is not a vocabulary question bank', () => {
+  const vocabulary = [
+    'apple /ˈæpl/ n. 苹果',
+    'book /bʊk/ n. 书',
+    'curious /ˈkjʊəriəs/ adj. 好奇的',
+  ].join('\n')
+  const routedWordbook = detectEnglishMaterial({ name: '研究生数学真题与题库.txt', content: vocabulary })
+  assert.equal(routedWordbook.kind, 'wordbook')
+
+  const calculusQuiz = [
+    '# Calculus practice', '1. Find the derivative of x squared.', 'A. 2x', 'B. x', 'C. x squared', 'D. 0', 'Answer: A',
+    '2. Evaluate the integral of 2x from zero to one.', 'A. 0', 'B. 1', 'C. 2', 'D. 4', 'Answer: B',
+    '3. Which matrix has eigenvalues zero and three, and verify the claim with the mean value theorem?', 'A. identity', 'B. zero matrix', 'C. projection', 'D. rotation', 'Answer: C',
+  ].join('\n')
+  const routedMath = detectEnglishMaterial({ name: 'English_Vocabulary_Question_Bank.txt', content: calculusQuiz })
+  assert.equal(routedMath.kind, null)
+  assert.match(routedMath.reason, /math|数学/)
 })
 
 test('ability state normalization rejects unknown targets and out-of-range self-ratings', () => {

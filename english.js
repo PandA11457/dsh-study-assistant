@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { parseCetExamBank } from './exam_bank.js'
+import { classifySubjectContent } from './domain.js'
 
 /*
  * English materials are deliberately local and deterministic:
@@ -498,18 +499,11 @@ export function parseQuestionBank({ name = '', content = '', title = '' } = {}) 
 function splitWords(value) {
   return text(value).split(/[\s,，、;；/|]+/).map((x) => x.trim().toLowerCase()).filter((x) => x.length >= 2)
 }
-export function detectEnglishMaterial({ name = '', content = '' } = {}) {
-  const fileName = trim(name)
+export function detectEnglishMaterial({ content = '' } = {}) {
   const body = text(content)
   const sample = body.slice(0, 80000)
   const scores = { wordbook: 0, qbank: 0 }
   const reasons = []
-  const nameHints = [
-    ['wordbook', /(单词|词汇|生词|word\s*book|wordbook|vocab|glossary|词汇表|背词)/i, 9, '文件名/标题含词汇书特征'],
-    ['qbank', /(题库|真题|试题|模拟题|模拟试卷|练习册|习题|试卷|question\s*bank|qbank|workbook|exercises|exam|quiz)/i, 9, '文件名/标题含题库特征'],
-  ]
-  for (const [kind, re, points, why] of nameHints) if (re.test(fileName)) { scores[kind] += points; reasons.push(why) }
-  if (/(英语|english|托福|雅思|toefl|ielts|cet\s*[46]|四级|六级)/i.test(fileName)) { scores.wordbook += 1; scores.qbank += 1 }
   const lines = sample.replace(/\r\n?/g, '\n').split('\n').map(trim).filter(Boolean)
   const first = lines.slice(0, 12)
   const firstJoined = first.join(' ').toLowerCase()
@@ -535,16 +529,24 @@ export function detectEnglishMaterial({ name = '', content = '' } = {}) {
   }
   const shortLexicon = lines.length <= 12 && wordLike >= 2 && wordLike / Math.max(1, lines.length) >= 0.5
   if (wordLike >= 4 || shortLexicon) { scores.wordbook += 5; reasons.push('存在多行「单词 + 释义」词条') }
-  const letters = (sample.match(/[A-Za-z]/g) || []).length
-  const cjk = (sample.match(/[\u4e00-\u9fff]/g) || []).length
-  const looksEnglish = /(english|英语|英文)/i.test(fileName) || (letters >= 160 && letters >= cjk * 0.32)
-  // A generic formula, code or Chinese note is not an English material.
-  if (!looksEnglish && scores.wordbook < 9 && scores.qbank < 9) return { kind: null, confidence: 0, reason: '未检测到英语学习资料特征' }
   const kind = scores.wordbook >= scores.qbank ? 'wordbook' : 'qbank'
   const best = scores[kind]
   const other = scores[kind === 'wordbook' ? 'qbank' : 'wordbook']
   if (best < 4) return { kind: null, confidence: 0, reason: '未检测到单词书或题库的稳定结构' }
-  return { kind, confidence: Math.min(0.99, Math.max(0.55, best / Math.max(10, best + other))), reason: [...new Set(reasons)].join('；') || '根据内容结构识别' }
+  // Multiple-choice structure alone is not an English-learning signal: an
+  // English-written calculus quiz is still mathematics, and a Chinese physics
+  // paper is still physics. Explicit dictionary rows (word + meaning/POS/phone
+  // tic) are already unambiguous English vocabulary, even for a glossary of
+  // mathematical terms.
+  const domain = classifySubjectContent(sample)
+  if (kind === 'qbank' && domain.confident && domain.subject !== 'english') {
+    return { kind: null, confidence: 0, reason: `题目内容属于${domain.subject}，仅选项格式不足以归入英语题库` }
+  }
+  return {
+    kind,
+    confidence: Math.min(0.99, Math.max(0.55, best / Math.max(10, best + other))),
+    reason: [...new Set(reasons)].join('；') || '根据内容结构识别',
+  }
 }
 
 export function wordbookWords(documents, docId = 'all') {

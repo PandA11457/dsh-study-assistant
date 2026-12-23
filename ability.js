@@ -6,6 +6,8 @@
 // total is discounted for how many distinct knowledge points have evidence.
 // Imports, self-ratings and legacy mastery never add points.
 
+import { classifySubjectContent, materialEvidenceText } from './domain.js'
+
 export const RUBRIC_VERSION = '2026.12.2'
 
 // Minimum number of distinct knowledge points with first-attempt evidence for
@@ -225,20 +227,6 @@ export const DEFAULT_ABILITY = {
   ratings: { math: {}, physics: {}, english: {}, ai: {} },
 }
 
-const SUBJECT_HINTS = {
-  math: ['数学', '函数', '极限', '连续', '导数', '微分', '积分', '级数', '矩阵', '行列式', '向量', '概率', '统计', '几何', '三角', '方程', '不等式', '多项式', '线性代数', '微积分', '拓扑', '数论', '泛函', '实数', '复数', '中值定理', '特征值', '特征向量', '收敛'],
-  physics: ['物理', '力学', '速度', '加速度', '牛顿', '受力', '动量', '能量', '功率', '电场', '磁场', '电流', '电压', '电阻', '电路', '热力学', '熵', '温度', '光学', '折射', '干涉', '衍射', '波动', '波函数', '量子', '原子', '相对论', '引力', '简谐', '质点', '刚体', '压强', '密度', '麦克斯韦', '薛定谔'],
-  english: ['英语', 'english', '词汇', '语法', '四级', '六级', 'cet', '阅读', '完形', '翻译', '写作', '作文', '听力', '口语', '时态', '从句', '词根', '词缀', '短语', '日常交际', '语篇', '长难句'],
-  ai: ['人工智能', '机器学习', '深度学习', '神经网络', 'python', '编程', '代码', '算法', '数据', '训练', '过拟合', '梯度下降', '反向传播', 'transformer', '自然语言处理', '计算机视觉', '强化学习', '大模型', '提示词', '监督学习', '聚类', '分类器', '损失函数', '特征工程', '模型评估', 'pytorch', 'tensorflow'],
-}
-
-const STRONG_TITLE = [
-  ['ai', /python|人工智能|机器学习|深度学习|神经网络|大模型|pytorch|tensorflow/i],
-  ['english', /英语|english|cet[- ]?[46]|四级|六级|雅思|ielts|托福|toefl|词汇|语法/i],
-  ['physics', /物理|力学|电磁学|电动力学|量子力学|统计物理|热学|光学/i],
-  ['math', /数学|微积分|线性代数|高等代数|概率论|数理统计|几何|复变|实变|泛函|拓扑|数论|微分方程/i],
-]
-
 export function normalizeSubject(value) {
   const raw = String(value || '').trim().toLowerCase()
   if (!raw) return undefined
@@ -249,33 +237,17 @@ export function normalizeSubject(value) {
   return undefined
 }
 
-function heuristicSubject(doc, kp) {
-  const title = String(doc?.title || doc?.name || '')
-  for (const [subject, pattern] of STRONG_TITLE) {
-    if (pattern.test(title)) return subject
-  }
-  const fields = [
-    [title, 4], [kp?.name || '', 3], [kp?.chapter || '', 2],
-    [[...(kp?.tags || []), ...(doc?.tags || [])].join(' '), 2],
-    [kp?.definition || '', 1], [kp?.why || '', 1], [doc?.summary || '', 1],
-  ]
-  let best = 'general'
-  let bestScore = 0
-  for (const [subject, hints] of Object.entries(SUBJECT_HINTS)) {
-    let score = 0
-    for (const [text, weight] of fields) {
-      const haystack = String(text || '').toLowerCase()
-      if (!haystack) continue
-      for (const hint of hints) if (haystack.includes(hint.toLowerCase())) score += weight
-    }
-    if (score > bestScore) { best = subject; bestScore = score }
-  }
-  return bestScore >= 2 ? best : 'general'
-}
-
 /** Classify a document or one of its points into one of the four assessed subjects. */
 export function classifyMaterial(doc, point) {
-  return normalizeSubject(point?.subject) || normalizeSubject(doc?.subject) || heuristicSubject(doc, point)
+  const declared = normalizeSubject(point?.subject) || normalizeSubject(doc?.subject)
+  const content = classifySubjectContent(materialEvidenceText(doc, point))
+  if (content.confident && content.subject !== declared) return content.subject
+  if (declared) return declared
+  if (point) {
+    const whole = classifySubjectContent(materialEvidenceText(doc, null))
+    if (whole.confident) return whole.subject
+  }
+  return 'general'
 }
 
 function clampInt(value) {

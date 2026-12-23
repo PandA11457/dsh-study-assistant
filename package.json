@@ -1,6 +1,6 @@
 {
   "name": "dsh-study-assistant",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "学习研究档案 — 原生 DSH 学习工作台：多文件导入、LaTeX 知识点、英语词书与真题题库、练习评估、可缩放知识图谱与资料问答。",
   "icon": "icon.svg",
@@ -16,6 +16,7 @@
     "client.js",
     "english.js",
     "exam_bank.js",
+    "domain.js",
     "ability.js",
     "knowledge_catalog.js",
     "study_model.js",
@@ -29,7 +30,9 @@
     "requirements.txt"
   ],
   "scripts": {
-    "test": "node --test --test-isolation=none test/ability.test.mjs test/exam_bank.test.mjs test/largefile.test.mjs test/plugin.test.mjs"
+    "check-deps": "python -X utf8 -B extract_docs.py --check-deps",
+    "install-deps": "python -m pip install -r requirements.txt",
+    "test": "node --test --test-isolation=none test/ability.test.mjs test/dependencies.test.mjs test/exam_bank.test.mjs test/largefile.test.mjs test/plugin.test.mjs"
   },
   "dsh": {
     "bundle": {
